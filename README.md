@@ -2,7 +2,7 @@
 
 Append records over HTTP or bidirectional gRPC. Keep pending writes in SQLite, group small requests into table commits and retrieve the same receipt after a retry.
 
-Node.js 22.15+ · [Local setup](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/zerobus-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/zerobus-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/zerobus-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
