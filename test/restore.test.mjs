@@ -103,3 +103,74 @@ test('Iceberg checks the recorded snapshot as well as the sequence', async (t) =
   await table.updateProperties({ [stream]: sequence + ':' + (BigInt(snapshot) + 1n) });
   await assert.rejects(bus.getReceipt('orders', key.idempotencyKey), changed);
 });
+
+test('two live Iceberg checkpoint copies cannot acknowledge each other’s first batch', async (t) => {
+  const { open, options, rows } = await fixture(t, 'iceberg');
+  await (await open()).close();
+  const copy = { ...options, checkpoint: options.checkpoint + '.copy' };
+  await cp(options.checkpoint, copy.checkpoint);
+  const a = await open();
+  const b = await Zerobus.open(copy);
+  try {
+    await a.ingest('orders', [row], key);
+    await assert.rejects(
+      b.ingest('orders', [{ id: 7n, name: 'other' }], { idempotencyKey: 'other' }),
+      changed,
+    );
+    assert.equal(await b.getReceipt('orders', 'other'), undefined);
+    assert.equal(b.stats().pendingRequests, 1);
+  } finally {
+    await assert.rejects(b.close(), changed);
+  }
+  const [report] = (await Zerobus.inspect(copy)).targets;
+  assert.equal(report.status, 'history-mismatch');
+  assert.equal(report.publishedVersion, null);
+  assert.equal(report.pending.group.attemptedVersion, null);
+  await assert.rejects(Zerobus.open(copy), changed);
+  assert.deepEqual(await rows(), [row]);
+});
+
+test('a live Iceberg receipt rejects a fork whose stream has advanced further', async (t) => {
+  const { path, options, open } = await fixture(t, 'iceberg');
+  await (await open()).close();
+  const checkpoint = options.checkpoint + '.copy';
+  await cp(options.checkpoint, checkpoint);
+  await cp(path, path + '.base', { recursive: true });
+  const original = await open();
+  const receipt = await original.ingest('orders', [row], key);
+  const properties = (await LocalTable.open(path)).properties();
+  const stream = Object.keys(properties).find((key) => key.startsWith('zerobus.'));
+  await rename(path, path + '.original');
+  await cp(path + '.base', path, { recursive: true });
+  const fork = await open({ checkpoint });
+  await fork.ingest('orders', [{ id: 4n, name: 'other' }], key);
+  await fork.ingest('orders', [{ id: 5n, name: 'later' }], { idempotencyKey: 'next' });
+  await fork.close();
+  await assert.rejects(original.getReceipt('orders', key.idempotencyKey), changed);
+  await assert.rejects(original.ingest('orders', [row], key), changed);
+  await rename(path, path + '.fork');
+  await rename(path + '.base', path);
+  const external = await (await LocalTable.open(path)).append([{ id: 6n, name: 'other' }]);
+  await external.updateProperties({ [stream]: properties[stream] });
+  await assert.rejects(original.getReceipt('orders', key.idempotencyKey), changed);
+  await original.close();
+  assert.equal((await Zerobus.inspect(options)).targets[0].status, 'history-mismatch');
+  await assert.rejects(Zerobus.open(options), changed);
+  await rename(path, path + '.external');
+  await rename(path + '.original', path);
+  const restored = await open();
+  assert.equal((await restored.getReceipt('orders', key.idempotencyKey)).version, receipt.version);
+});
+
+test('Iceberg preserves the original receipt after an intentional rollback of visible rows', async (t) => {
+  const { path, open, rows } = await fixture(t, 'iceberg');
+  const external = { id: 7n, name: 'external' };
+  const previous = await (await LocalTable.open(path)).append([external]);
+  const bus = await open();
+  const receipt = await bus.ingest('orders', [row], key);
+  await bus.close();
+  await (await LocalTable.open(path)).rollback(previous.currentSnapshot()['snapshot-id']);
+  const resumed = await open();
+  assert.deepEqual(await resumed.ingest('orders', [row], key), { ...receipt, duplicate: true });
+  assert.deepEqual(await rows(), [external]);
+});

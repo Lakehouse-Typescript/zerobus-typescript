@@ -164,7 +164,7 @@ Inspection leaves the checkpoint and tables as they are. A clean checkpoint open
 
 The CLI exits with code 0 for the first four statuses, 2 when a target needs attention and 1 for command or checkpoint errors, including an active writer. The API returns `ok: true` for exit code 0 and throws for command or checkpoint errors. The report describes ingestion history at inspection time. The writer checks it again when it starts.
 
-`confirmed` records the first request sequence and receipt version of the last acknowledged group. `pending` counts queued requests, rows and bytes. Its `group` shows the sequence, request count and attempted Delta version once a batch has formed. `publishedVersion` identifies an interrupted group’s original commit. All sequences and versions are decimal strings.
+`confirmed` records the first request sequence and receipt version of the last acknowledged group. `pending` counts queued requests, rows and bytes. Its `group` shows the sequence, request count and, once staged, the attempted Delta version or Iceberg snapshot ID. `publishedVersion` identifies an interrupted group’s original commit. All sequences and versions are decimal strings.
 
 `tableVersion` includes other writers’ commits. Compare `confirmed` with the stream’s `marker` to track this writer. Iceberg stores a sequence and snapshot ID. Delta stores a sequence with `version: null`. When Delta expires a marker, inspection reports `marker: null` and checks the transaction log for later writes from this stream. The report contains only progress metadata and recovery instructions.
 
@@ -178,6 +178,12 @@ The CLI exits with code 0 for the first four statuses, 2 when a target needs att
 Use **await bus.getReceipt(target, key)** to look up a committed request. A lookup or replay checks the table UUID and the latest acknowledged ingestion progress. Each receipt identifies the original commit, including after later updates or deletes.
 
 Restore the table and checkpoint together. Zerobus compares the Iceberg stream sequence and snapshot ID or the Delta transaction sequence and table version with the checkpoint. A temporary metadata outage returns UNAVAILABLE. A table replacement or a detected history mismatch returns TARGET_CHANGED (HTTP 409). Restore the matching history and reopen the writer to resume queued requests.
+
+For Iceberg, keep the stream property and retain snapshots through acknowledgement. Zerobus records the staged snapshot ID in SQLite before publication and compares it with the stream property on recovery. An exact match still identifies the original write after snapshot expiration or a deliberate rollback of the current snapshot. Receipts describe publication, even when later table operations change which rows are visible. If the property and retained snapshots leave an attempt ambiguous, restore the matching history before resuming.
+
+Iceberg v2 and later record a sequence number for each staged snapshot. A retry can proceed when a different snapshot took that position. Once the evidence expires, or for v1 tables with an unresolved attempt, verify the original publication and restore the matching checkpoint.
+
+Before upgrading, drain pending Iceberg writes with the original writer and table. Older checkpoints with completed or ungrouped queued requests upgrade automatically. For an interrupted group that predates snapshot tracking, reconcile the original snapshot and restore a checkpoint with its receipt.
 
 For Delta, retain the original JSON commits for the latest confirmed receipt and any interrupted attempt, including while the transaction marker is live. Zerobus saves a fingerprint of the exact commit bytes in SQLite before publishing them. Startup, inspection and receipt lookup verify the latest confirmed commit against the table. Recovery also verifies the attempted commit before acknowledging an interrupted group. This distinguishes two copies of a table that reused the same stream, sequence and version. Older checkpoints use the recorded version, stream and sequence until the next publication adds a fingerprint.
 

@@ -20,6 +20,7 @@ interface Pending extends Entry {
   individual: number;
   attempt: string | null;
   deltaHash: string | null;
+  icebergSequence: string | null;
 }
 export interface Group {
   id: number;
@@ -27,16 +28,18 @@ export interface Group {
   rows: Row[];
   attempt: string | null;
   deltaHash: string | null;
+  icebergSequence: string | null;
 }
 export interface Progress {
   sequence: bigint;
   version: string;
   deltaHash?: string | null;
+  icebergSequence?: string | null;
 }
 
-// Read-only inspection can encounter a checkpoint from before commit hashes.
-function hasDeltaHash(db: DatabaseSync) {
-  return Boolean(db.prepare("SELECT 1 FROM pragma_table_info('queue') WHERE name='deltaHash'").get());
+// Read-only inspection can encounter a checkpoint from before these columns.
+function hasColumn(db: DatabaseSync, name: string) {
+  return Boolean(db.prepare("SELECT 1 FROM pragma_table_info('queue') WHERE name=?").get(name));
 }
 export interface Counts {
   requests: number;
@@ -50,7 +53,8 @@ export function lastConfirmed(db: DatabaseSync, name: string): Progress | undefi
   let last: Progress | undefined;
   for (const row of db
     .prepare(
-      `SELECT id,version,${hasDeltaHash(db) ? 'deltaHash' : 'NULL'} AS deltaHash
+      `SELECT id,version,${hasColumn(db, 'deltaHash') ? 'deltaHash' : 'NULL'} AS deltaHash,
+      ${hasColumn(db, 'icebergSequence') ? 'icebergSequence' : 'NULL'} AS icebergSequence
       FROM queue WHERE target=? AND version IS NOT NULL ORDER BY id DESC`,
     )
     .iterate(name)) {
@@ -59,6 +63,7 @@ export function lastConfirmed(db: DatabaseSync, name: string): Progress | undefi
       sequence: BigInt(row.id as number),
       version: String(row.version),
       deltaHash: row.deltaHash as string | null,
+      icebergSequence: row.icebergSequence as string | null,
     };
   }
   return last;
@@ -67,7 +72,8 @@ export function lastConfirmed(db: DatabaseSync, name: string): Progress | undefi
 export function firstPending(db: DatabaseSync, name: string) {
   const row = db
     .prepare(
-      `SELECT groupId,attempt,${hasDeltaHash(db) ? 'deltaHash' : 'NULL'} AS deltaHash
+      `SELECT groupId,attempt,${hasColumn(db, 'deltaHash') ? 'deltaHash' : 'NULL'} AS deltaHash,
+      ${hasColumn(db, 'icebergSequence') ? 'icebergSequence' : "'legacy'"} AS icebergSequence
       FROM queue WHERE target=? AND version IS NULL ORDER BY id LIMIT 1`,
     )
     .get(name);
@@ -76,6 +82,7 @@ export function firstPending(db: DatabaseSync, name: string) {
     sequence: BigInt(row.groupId as number),
     attempt: row.attempt as string | null,
     deltaHash: row.deltaHash as string | null,
+    icebergSequence: row.icebergSequence as string | null,
   };
 }
 
@@ -128,12 +135,21 @@ export class Checkpoint {
             'CREATE TABLE IF NOT EXISTS queue (' +
             'id INTEGER PRIMARY KEY AUTOINCREMENT,target TEXT NOT NULL REFERENCES targets(name),requestKey TEXT NOT NULL,' +
             'hash TEXT NOT NULL,rowCount INTEGER NOT NULL,size INTEGER NOT NULL,payload TEXT,version TEXT,' +
-            'groupId INTEGER, individual INTEGER NOT NULL DEFAULT 0,attempt TEXT,deltaHash TEXT,UNIQUE(target,requestKey));' +
+            'groupId INTEGER, individual INTEGER NOT NULL DEFAULT 0,attempt TEXT,deltaHash TEXT,icebergSequence TEXT,UNIQUE(target,requestKey));' +
             'CREATE INDEX IF NOT EXISTS pending ON queue(target,id) WHERE version IS NULL;' +
             'CREATE INDEX IF NOT EXISTS batches ON queue(groupId) WHERE groupId IS NOT NULL;' +
             'CREATE INDEX IF NOT EXISTS receipts ON queue(target,id) WHERE version IS NOT NULL;',
         );
-        if (!hasDeltaHash(db)) db.exec('ALTER TABLE queue ADD COLUMN deltaHash TEXT');
+        if (!hasColumn(db, 'deltaHash')) db.exec('ALTER TABLE queue ADD COLUMN deltaHash TEXT');
+        if (!hasColumn(db, 'icebergSequence')) {
+          // Older Iceberg writers could publish a formed group without ever
+          // saving its snapshot ID. Preserve that distinction across restarts.
+          db.exec(`BEGIN;
+            ALTER TABLE queue ADD COLUMN icebergSequence TEXT;
+            UPDATE queue SET icebergSequence='legacy' WHERE groupId=id AND attempt IS NULL
+              AND target IN (SELECT name FROM targets WHERE identity LIKE 'iceberg:%');
+            COMMIT;`);
+        }
       } catch (error) {
         this.#lock.close();
         throw error;
@@ -173,6 +189,16 @@ export class Checkpoint {
   }
   firstPending(name: string) {
     return firstPending(this.#db, name);
+  }
+  icebergPublication(name: string, sequence: bigint) {
+    if (sequence > Number.MAX_SAFE_INTEGER) return;
+    const row = this.#db
+      .prepare(
+        'SELECT coalesce(version,attempt) AS snapshot,icebergSequence FROM queue WHERE target=? AND id=?',
+      )
+      .get(name, sequence);
+    if (row?.snapshot == null) return;
+    return { sequence, attempt: String(row.snapshot), icebergSequence: row.icebergSequence as string | null };
   }
   pendingTargets(): string[] {
     return this.#db
@@ -242,12 +268,23 @@ export class Checkpoint {
       rows: entries.flatMap((e) => decodeRows(e.payload)),
       attempt: first.attempt,
       deltaHash: first.deltaHash,
+      icebergSequence: first.icebergSequence,
     };
   }
   attempt(group: Group, version: string, deltaHash: string) {
     this.#db.prepare('UPDATE queue SET attempt=?,deltaHash=? WHERE id=?').run(version, deltaHash, group.id);
     group.attempt = version;
     group.deltaHash = deltaHash;
+  }
+  icebergAttempt(group: Group, snapshot: bigint, sequence: bigint | undefined) {
+    const version = String(snapshot);
+    const position = sequence === undefined ? null : String(sequence);
+    this.#db
+      .prepare('UPDATE queue SET attempt=?,icebergSequence=? WHERE id=?')
+      .run(version, position, group.id);
+    group.attempt = version;
+    group.icebergSequence = position;
+    return version;
   }
   complete(group: Group, version: string) {
     this.#db
@@ -259,6 +296,7 @@ export class Checkpoint {
       sequence: BigInt(group.id),
       version,
       deltaHash: group.deltaHash,
+      icebergSequence: group.icebergSequence,
     });
   }
   invalid(group: Group) {
@@ -266,7 +304,9 @@ export class Checkpoint {
     // neighbors individually before rejecting a single invalid submission.
     if (group.entries.length > 1) {
       this.#db
-        .prepare('UPDATE queue SET groupId=NULL,individual=1,attempt=NULL,deltaHash=NULL WHERE groupId=?')
+        .prepare(
+          'UPDATE queue SET groupId=NULL,individual=1,attempt=NULL,icebergSequence=NULL,deltaHash=NULL WHERE groupId=?',
+        )
         .run(group.id);
     } else {
       this.#db.prepare('DELETE FROM queue WHERE id=? AND version IS NULL').run(group.id);

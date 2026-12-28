@@ -1,11 +1,18 @@
 import type { DeltaStorage, DeltaTable } from 'delta-typescript';
+import type { LocalTable } from 'iceberg-typescript/table';
 import type { Group, Progress } from './checkpoint.js';
 import { digest } from './codec.js';
 import { ZerobusError } from './errors.js';
 
 export class HistoryConflict extends ZerobusError {
-  constructor(readonly reason: 'checkpoint-behind' | 'table-behind' | 'history-mismatch') {
-    super('TARGET_CHANGED', 'Table ingestion history changed. Restore the matching table and checkpoint.');
+  constructor(
+    readonly reason: 'checkpoint-behind' | 'table-behind' | 'history-mismatch',
+    readonly action?: string,
+  ) {
+    super(
+      'TARGET_CHANGED',
+      action ?? 'Table ingestion history changed. Restore the matching table and checkpoint.',
+    );
   }
 }
 
@@ -26,11 +33,103 @@ export function icebergMarker(value: string | undefined): Progress | undefined {
   return { sequence: BigInt(match[1]!), version: match[2]! };
 }
 
-export function verifyIceberg(marker: Progress | undefined, confirmed: Progress | undefined) {
+function verifyIceberg(marker: Progress | undefined, confirmed: Progress | undefined) {
   if (!confirmed) return;
   if (!marker || marker.sequence < confirmed.sequence) throw new HistoryConflict('table-behind');
   if (marker.sequence === confirmed.sequence && marker.version !== confirmed.version)
     throw new HistoryConflict('history-mismatch');
+}
+
+type IcebergAttempt = Pick<Group, 'attempt' | 'icebergSequence'> & { sequence: bigint };
+
+function inconsistentIcebergHistory(): never {
+  throw new HistoryConflict(
+    'history-mismatch',
+    'Restore the Iceberg stream property and matching snapshot before resuming.',
+  );
+}
+
+export function recoverIceberg(
+  metadata: LocalTable['metadata'],
+  stream: string,
+  marker: Progress | undefined,
+  confirmed: Progress | undefined,
+  pending: IcebergAttempt | undefined,
+) {
+  verifyIceberg(marker, confirmed);
+  checkSequence(confirmed, marker?.sequence, pending?.sequence);
+  const published = marker && marker.sequence === pending?.sequence ? marker.version : undefined;
+  if (pending?.icebergSequence === 'legacy')
+    throw new HistoryConflict(
+      'history-mismatch',
+      'Reconcile the pending group with its original Iceberg snapshot and restore the corresponding checkpoint before resuming.',
+    );
+  if (published && published !== pending?.attempt)
+    throw new HistoryConflict(
+      'history-mismatch',
+      'Match the pending group with its original Iceberg snapshot and checkpoint before resuming.',
+    );
+
+  // A restored property can point behind a retained publication. Check the
+  // stream summary even if a later snapshot belongs to a different writer.
+  const position = pending?.icebergSequence == null ? undefined : BigInt(pending.icebergSequence);
+  const attemptedId = pending?.attempt == null ? undefined : BigInt(pending.attempt);
+  const markerId = marker && BigInt(marker.version);
+  const confirmedPosition =
+    confirmed?.icebergSequence == null ? undefined : BigInt(confirmed.icebergSequence);
+  const confirmedId = confirmed && BigInt(confirmed.version);
+  const latest = metadata['last-sequence-number'];
+  if (confirmedPosition !== undefined && confirmedPosition > (latest ?? 0n))
+    throw new HistoryConflict('table-behind');
+  let occupied = false;
+  for (const snapshot of metadata.snapshots ?? []) {
+    const id = snapshot['snapshot-id'];
+    const slot = snapshot['sequence-number'];
+    const summary = snapshot.summary;
+    const own = summary?.['zerobus.stream'] === stream;
+    const sequence = summary?.['zerobus.sequence'];
+    if (
+      confirmedPosition !== undefined &&
+      confirmedPosition > 0n &&
+      (slot === confirmedPosition) !== (id === confirmedId)
+    )
+      inconsistentIcebergHistory();
+    if (position !== undefined && slot === position) {
+      if (published && id !== attemptedId) inconsistentIcebergHistory();
+      occupied = true;
+    }
+    if (id === attemptedId && (!published || (position !== undefined && slot !== position)))
+      inconsistentIcebergHistory();
+    if (marker && id === markerId && (!own || sequence !== String(marker.sequence)))
+      throw new HistoryConflict('history-mismatch');
+    if (!own) continue;
+    if (!marker || !sequence || !/^\d+$/.test(sequence)) inconsistentIcebergHistory();
+    const observed = BigInt(sequence);
+    if (
+      observed > marker.sequence ||
+      (observed === marker.sequence && id !== markerId) ||
+      (observed === confirmed?.sequence && id !== confirmedId)
+    )
+      inconsistentIcebergHistory();
+  }
+  if (published && position !== undefined && position > (latest ?? 0n))
+    throw new HistoryConflict('table-behind');
+  if (!published && attemptedId !== undefined) {
+    // On a commit conflict another snapshot may have taken our sequence
+    // number. An expired slot leaves the outcome ambiguous.
+    if (position === undefined || position === 0n)
+      throw new HistoryConflict(
+        'history-mismatch',
+        'Verify the original Iceberg v1 snapshot and stream property before retrying this group.',
+      );
+    if (latest === undefined || latest < position - 1n) throw new HistoryConflict('table-behind');
+    if (latest >= position && !occupied)
+      throw new HistoryConflict(
+        'history-mismatch',
+        'Restore the attempted Iceberg snapshot history before retrying this group.',
+      );
+  }
+  return published;
 }
 
 type Attempt = Pick<Group, 'attempt' | 'deltaHash'> & { sequence: bigint };

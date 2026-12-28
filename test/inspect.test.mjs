@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { FileStorage, openTable } from 'delta-typescript';
 import { LocalTable } from 'iceberg-typescript/table';
 import { Zerobus } from 'zerobus-typescript';
-import { fixture, key, row } from './helpers.mjs';
+import { fixture, key, row, schema, temporary } from './helpers.mjs';
 
 const script = (name) => fileURLToPath(new URL(name, import.meta.url));
 function run(name, ...args) {
@@ -64,9 +64,7 @@ for (const format of ['delta', 'iceberg']) {
         );
         assert.deepEqual(
           entry.pending.group,
-          published
-            ? { sequence: '1', requests: 2, attemptedVersion: format === 'delta' ? published : null }
-            : null,
+          published ? { sequence: '1', requests: 2, attemptedVersion: published } : null,
         );
         if (published) assert.notEqual(entry.tableVersion, published);
         assert.deepEqual(await unchanged(root, options), report);
@@ -380,6 +378,131 @@ test('Delta matches the exact interrupted attempt and checks for later writes af
   assert.equal(stale.targets[0].status, 'checkpoint-behind');
   assert.equal(stale.targets[0].publishedVersion, null);
   await assert.rejects(Zerobus.open(backup), { code: 'TARGET_CHANGED' });
+});
+
+test('Iceberg ties recovery to the original staged snapshot even when a fork reuses the sequence', async (t) => {
+  const { root, path, options, open, rows } = await fixture(t, 'iceberg');
+  await (await open()).close();
+  const checkpoint = join(root, 'other.sqlite');
+  await copyFile(options.checkpoint, checkpoint);
+  await cp(path, path + '.empty', { recursive: true });
+  const crash = run('./crash.mjs', 'committed', JSON.stringify(options));
+  assert.equal(crash.status, 42, crash.stderr);
+  const original = (await unchanged(root, options)).targets[0].publishedVersion;
+  const properties = (await LocalTable.open(path)).properties();
+  const stream = Object.keys(properties).find((key) => key.startsWith('zerobus.'));
+  await rename(path, path + '.original');
+  await cp(path + '.empty', path, { recursive: true });
+  const other = await open({ checkpoint });
+  const batch = [
+    { id: 5n, name: 'a' },
+    { id: 6n, name: 'b' },
+  ];
+  const fork = await other.ingest('orders', batch, { idempotencyKey: 'different' });
+  await other.close();
+  const [report] = (await unchanged(root, options)).targets;
+  assert.equal(report.status, 'history-mismatch');
+  assert.equal(report.pending.group.attemptedVersion, original);
+  assert.equal(report.marker.version, fork.version);
+  assert.notEqual(report.marker.version, original);
+  assert.equal(report.publishedVersion, null);
+  await assert.rejects(Zerobus.open(options), { code: 'TARGET_CHANGED' });
+  assert.deepEqual(await rows(), batch);
+  await rename(path, path + '.different');
+  // A copied property cannot override a retained, unrelated snapshot at the same position.
+  await rename(path + '.empty', path);
+  const external = await (await LocalTable.open(path)).append(batch);
+  await external.updateProperties({ [stream]: properties[stream] });
+  const [copied] = (await unchanged(root, options)).targets;
+  assert.equal(copied.marker.version, original);
+  assert.equal(copied.status, 'history-mismatch');
+  await assert.rejects(Zerobus.open(options), { code: 'TARGET_CHANGED' });
+  await rename(path, path + '.external');
+  await rename(path + '.original', path);
+  const resumed = await open();
+  assert.equal((await resumed.getReceipt('orders', 'batch-2')).version, original);
+  assert.equal((await rows()).length, 2);
+});
+
+for (const formatVersion of [1, 3]) {
+  test(
+    'Iceberg v' +
+      formatVersion +
+      ' blocks duplicate publication after a missing marker and snapshot expiration',
+    async (t) => {
+      const root = await temporary(t);
+      const path = join(root, 'orders');
+      const options = {
+        checkpoint: join(root, 'queue.sqlite'),
+        targets: { orders: { format: 'iceberg', path } },
+      };
+      await LocalTable.create(path, schema, { formatVersion });
+      const rows = async () => Array.fromAsync((await LocalTable.open(path)).scan());
+      const crash = run('./crash.mjs', 'committed', JSON.stringify(options));
+      assert.equal(crash.status, 42, crash.stderr);
+      let table = await LocalTable.open(path);
+      const stream = Object.keys(table.properties()).find((k) => k.startsWith('zerobus.'));
+      const saved = table.properties()[stream];
+      table = await table.updateProperties({}, [stream]);
+      table = await table.append([{ id: 3n, name: 'external' }]);
+      for (const expired of [false, true]) {
+        if (expired) {
+          const cutoff = Date.now() + 1000;
+          table = await table.expireSnapshots({ olderThan: cutoff, now: cutoff, retainLast: 1 });
+          assert.equal(table.metadata.snapshots.length, 1);
+        }
+        const [report] = (await unchanged(root, options)).targets;
+        assert.equal(report.marker, null);
+        assert.equal(report.status, 'history-mismatch');
+        assert.match(report.action, /Iceberg/);
+        await assert.rejects(Zerobus.open(options), { code: 'TARGET_CHANGED' });
+        assert.equal((await rows()).length, 3);
+      }
+      await table.updateProperties({ [stream]: saved });
+      const resumed = await Zerobus.open(options);
+      t.after(() => resumed.close());
+      assert.equal((await resumed.getReceipt('orders', 'batch-2')).version, saved.split(':')[1]);
+      assert.equal((await rows()).length, 3);
+    },
+  );
+}
+
+test('legacy Iceberg checkpoints resume confirmed and queued requests and flag ambiguous publications', async (t) => {
+  for (const state of ['confirmed', 'queued', 'committed']) {
+    const { root, open, options, rows, path } = await fixture(t, 'iceberg');
+    if (state === 'confirmed') {
+      const bus = await open();
+      await bus.ingest('orders', [row], key);
+      await bus.close();
+    } else {
+      const crash = run('./crash.mjs', state, JSON.stringify(options));
+      assert.equal(crash.status, 42, crash.stderr);
+    }
+    const legacy = new DatabaseSync(options.checkpoint);
+    legacy.exec('ALTER TABLE queue DROP COLUMN icebergSequence; UPDATE queue SET attempt=NULL');
+    legacy.close();
+    const [report] = (await unchanged(root, options)).targets;
+    if (state === 'committed') {
+      assert.equal(report.status, 'history-mismatch');
+      assert.match(report.action, /original Iceberg snapshot/);
+      await assert.rejects(Zerobus.open(options), { code: 'TARGET_CHANGED' });
+      assert.equal((await unchanged(root, options)).targets[0].status, 'history-mismatch');
+      assert.equal((await rows()).length, 2);
+      let table = await LocalTable.open(path);
+      const stream = Object.keys(table.properties()).find((key) => key.startsWith('zerobus.'));
+      table = await table.updateProperties({}, [stream]);
+      table = await table.append([{ id: 3n, name: 'external' }]);
+      const cutoff = Date.now() + 1000;
+      await table.expireSnapshots({ olderThan: cutoff, now: cutoff, retainLast: 1 });
+      await assert.rejects(Zerobus.open(options), { code: 'TARGET_CHANGED' });
+      assert.equal((await rows()).length, 3);
+    } else {
+      assert.equal(report.status, state === 'confirmed' ? 'ready' : 'queued');
+      const resumed = await open();
+      assert.equal((await resumed.ingest('orders', [row], key)).duplicate, true);
+      assert.equal((await rows()).length, state === 'confirmed' ? 1 : 2);
+    }
+  }
 });
 
 test('inspection reports a changed Iceberg history alongside healthy targets and sanitizes server errors', async (t) => {

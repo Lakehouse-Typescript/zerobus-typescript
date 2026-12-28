@@ -9,7 +9,7 @@ import type { ZerobusOptions } from './bus.js';
 import { deltaStart, firstPending, lastConfirmed, pendingCounts, type Counts } from './checkpoint.js';
 import { checkTarget } from './codec.js';
 import { ZerobusError } from './errors.js';
-import { checkSequence, deltaHistory, HistoryConflict, icebergMarker, verifyIceberg } from './history.js';
+import { deltaHistory, HistoryConflict, icebergMarker, recoverIceberg } from './history.js';
 import { icebergSource, resolveTarget, type Target } from './targets.js';
 
 const actions = {
@@ -128,7 +128,7 @@ async function inspectTarget(
         : null,
     },
   };
-  const result = (status: RecoveryStatus) => ({ ...report, status, action: actions[status] });
+  const result = (status: RecoveryStatus, action = actions[status]) => ({ ...report, status, action });
   if (!target) return result('missing-target');
   const source = resolveTarget(name, target);
   try {
@@ -152,15 +152,14 @@ async function inspectTarget(
       if (saved.identity !== 'iceberg:' + table.uuid()) return result('target-changed');
       const marker = icebergMarker(table.properties()[String(saved.stream)]);
       if (marker) report.marker = { sequence: String(marker.sequence), version: marker.version };
-      verifyIceberg(marker, confirmed);
-      checkSequence(confirmed, marker?.sequence, group?.sequence);
-      if (marker && marker.sequence === group?.sequence) report.publishedVersion = marker.version;
+      report.publishedVersion =
+        recoverIceberg(table.metadata, String(saved.stream), marker, confirmed, group) ?? null;
     }
     if (report.publishedVersion !== null) return result('published');
     return result(report.pending.requests ? 'queued' : 'ready');
   } catch (error) {
     // Provider errors can contain credentials, object paths or request details.
-    return result(error instanceof HistoryConflict ? error.reason : 'unavailable');
+    return error instanceof HistoryConflict ? result(error.reason, error.action) : result('unavailable');
   }
 }
 

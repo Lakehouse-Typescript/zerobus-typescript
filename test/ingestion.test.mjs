@@ -225,7 +225,7 @@ test('Delta pins each new attempt across a conflict and a lost acknowledgement',
   assert.deepEqual(await resumed.getReceipt('orders', key.idempotencyKey), { ...receipt, duplicate: true });
 });
 
-test('Iceberg REST transaction handles a lost acknowledgement after a catalog commit', async (t) => {
+test('Iceberg REST retries an unpublished snapshot and recovers a lost acknowledgement', async (t) => {
   const root = await temporary(t);
   const store = await SQLiteCatalog.open(':memory:', { warehouse: join(root, 'warehouse') });
   t.after(() => store.close());
@@ -237,15 +237,31 @@ test('Iceberg REST transaction handles a lost acknowledgement after a catalog co
   const table = { namespace: ['sales'], name: 'orders' };
   await catalog.createNamespace(table.namespace);
   await catalog.createTable(table, schema, { formatVersion: 2 });
-  let interrupted = true;
+  const external = { id: 9n, name: 'external' };
+  let attempts = 0;
+  let abandoned;
+  let concurrentReceipt;
   const wrapper = {
     openTable: catalog.openTable.bind(catalog),
-    async transaction(...args) {
-      const result = await catalog.transaction(...args);
-      if (interrupted) {
-        interrupted = false;
-        throw new Error('Lost response');
+    async transaction(id, work, options) {
+      if (++attempts === 1) {
+        return catalog.transaction(
+          id,
+          async (tx) => {
+            await work(tx);
+            abandoned = tx.table.currentSnapshot()['snapshot-id'];
+            // A different snapshot takes this table sequence before publication.
+            await catalog.transaction(id, async (other) => {
+              await other.append([external]);
+            });
+            throw new Error('Interrupted before publication');
+          },
+          options,
+        );
       }
+      const result = await catalog.transaction(id, work, options);
+      if (attempts === 2) throw new Error('Lost response');
+      if (attempts === 4) concurrentReceipt = await bus.getReceipt('orders', key.idempotencyKey);
       return result;
     },
   };
@@ -255,11 +271,18 @@ test('Iceberg REST transaction handles a lost acknowledgement after a catalog co
   });
   t.after(() => bus.close());
   const receipt = await bus.ingest('orders', [row], key);
-  assert.equal(bus.stats().retries, 1);
+  assert.equal(bus.stats().retries, 2);
   const committed = await catalog.openTable(table);
+  assert.ok(abandoned);
+  assert.notEqual(String(abandoned), receipt.version);
   assert.equal(String(committed.currentSnapshot()['snapshot-id']), receipt.version);
-  assert.equal(committed.metadata.snapshots.length, 1);
-  assert.deepEqual(await Array.fromAsync(committed.scan()), [row]);
+  assert.equal(committed.metadata.snapshots.length, 2);
+  assert.deepEqual(
+    (await Array.fromAsync(committed.scan())).sort((a, b) => Number(a.id - b.id)),
+    [external, row],
+  );
+  await bus.ingest('orders', [row], { idempotencyKey: 'next' });
+  assert.deepEqual(concurrentReceipt, { ...receipt, duplicate: true });
   await catalog.dropTable(table);
   await catalog.createTable(table, schema, { formatVersion: 2 });
   await assert.rejects(bus.ingest('orders', [row], key), { code: 'TARGET_CHANGED' });

@@ -5,7 +5,7 @@ import type { RestCatalog, TableIdentifier } from 'iceberg-typescript/rest';
 import { LocalTable } from 'iceberg-typescript/table';
 import type { Checkpoint, Group, Progress } from './checkpoint.js';
 import { digest, type Row } from './codec.js';
-import { checkSequence, deltaHistory, deltaLogPath, icebergMarker, verifyIceberg } from './history.js';
+import { deltaHistory, deltaLogPath, icebergMarker, recoverIceberg } from './history.js';
 import { invalid, ZerobusError } from './errors.js';
 
 export type Target =
@@ -137,6 +137,7 @@ async function deltaSink(name: string, storage: DeltaStorage, db: Checkpoint): P
 }
 
 interface IceState {
+  readonly metadata: LocalTable['metadata'];
   uuid(): string | undefined;
   properties(): Readonly<Record<string, string>>;
   readonly schema: { readonly fields: readonly { name: string; type: unknown }[] };
@@ -158,26 +159,32 @@ async function icebergSink(
   const uuid = initial.uuid();
   if (!uuid) invalid('Iceberg ingestion requires a table UUID.');
   const stream = db.bind(name, 'iceberg:' + uuid);
-  function verify(table: IceState, confirmed: Progress | undefined): Progress | undefined {
+  function readMarker(table: IceState): Progress | undefined {
     if (table.uuid() !== uuid) changed();
-    const marker = icebergMarker(table.properties()[stream]);
-    verifyIceberg(marker, confirmed);
-    return marker;
+    return icebergMarker(table.properties()[stream]);
   }
-  const confirmed = db.confirmed(name);
-  checkSequence(confirmed, verify(initial, confirmed)?.sequence, db.firstPending(name)?.sequence);
+  recoverIceberg(initial.metadata, stream, readMarker(initial), db.confirmed(name), db.firstPending(name));
   function check(table: IceState, group: Group): string | undefined {
-    const marker = verify(table, db.confirmed(name));
-    if (marker) {
-      if (marker.sequence > BigInt(group.id)) changed();
-      if (marker.sequence === BigInt(group.id)) return marker.version;
-    }
+    const published = recoverIceberg(table.metadata, stream, readMarker(table), db.confirmed(name), {
+      sequence: BigInt(group.id),
+      attempt: group.attempt,
+      icebergSequence: group.icebergSequence,
+    });
+    if (published) return published;
     checkRows(group.rows, table.schema.fields);
   }
   return {
     async verifyIdentity() {
       const confirmed = db.confirmed(name);
-      verify(await open(), confirmed);
+      const table = await open();
+      const marker = readMarker(table);
+      // This lookup can overlap one or more publications. A newer marker
+      // must identify an exact snapshot staged or acknowledged by this writer.
+      const concurrent =
+        marker && confirmed && marker.sequence > confirmed.sequence
+          ? db.icebergPublication(name, marker.sequence)
+          : undefined;
+      recoverIceberg(table.metadata, stream, marker, confirmed, concurrent);
     },
     async append(group) {
       const appendOptions = (expectedSnapshotId: bigint | null) => ({
@@ -193,7 +200,8 @@ async function icebergSink(
             if (version) return;
             const options = appendOptions(tx.table.currentSnapshot()?.['snapshot-id'] ?? null);
             await writeRows(() => tx.append(group.rows, options));
-            version = String(tx.table.currentSnapshot()!['snapshot-id']);
+            const staged = tx.table.currentSnapshot()!;
+            version = db.icebergAttempt(group, staged['snapshot-id'], staged['sequence-number']);
             tx.updateProperties({ [stream]: group.id + ':' + version });
           },
           { retries: 0 },
@@ -205,7 +213,8 @@ async function icebergSink(
         await table.transaction(async (tx) => {
           const options = appendOptions(table.currentSnapshot()?.['snapshot-id'] ?? null);
           await writeRows(() => tx.table.append(group.rows, options));
-          version = String(tx.table.currentSnapshot()!['snapshot-id']);
+          const staged = tx.table.currentSnapshot()!;
+          version = db.icebergAttempt(group, staged['snapshot-id'], staged['sequence-number']);
           await tx.table.updateProperties({ [stream]: group.id + ':' + version });
         });
       }
