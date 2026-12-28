@@ -96,6 +96,8 @@ Use the destination schema to select field names and values. The writers validat
 
 Use finite numbers, safe integers, plain records, arrays and the tagged types above. Keep record nesting within 64 levels. Malformed input or an invalid row returns HTTP 400. Each request defines one validation unit. When a combined batch contains an invalid request, the writer retries each neighbor independently.
 
+Zerobus checks JSON numbers before queuing a request. Equivalent forms such as `1`, `1.0` and `10e-1` share a retry receipt. A number that would round, such as `1.0000000000000001`, returns `INVALID_ARGUMENT` and leaves the queue and existing receipts unchanged. To preserve precision from the start, use strings for exact decimals in compatible columns and `bigint` for large integers.
+
 ## Connect a catalog
 
 Pass a configured RestCatalog and table identifier to the library. Choose the catalog's storage provider and credentials in the [Iceberg guide](https://github.com/Lakehouse-Typescript/iceberg-typescript/blob/main/docs/rest-catalogs.md).
@@ -123,6 +125,49 @@ try {
 
 Enable local file access for a trusted catalog with a shared local warehouse. The CLI accepts an Iceberg target with catalogUrl, table and allowLocalFileIO, and reads ICEBERG_BEARER_TOKEN. For remote Delta stores the library accepts a DeltaStorage object in the target's storage field. Configure a storage provider that supports atomic file creation.
 
+## Inspect a stopped checkpoint
+
+Stop the writer and run the following command with its [service configuration](#serve-tables). It prints a JSON report for each configured target and any additional targets with queued requests. Local inspection uses filesystem access. For Iceberg REST tables, supply the usual catalog credentials.
+
+~~~sh
+node dist/cli.js inspect --config config.json
+~~~
+
+For embedded writers, call `Zerobus.inspect` with the same options you use for `Zerobus.open`.
+
+~~~ts
+import { Zerobus } from 'zerobus-typescript';
+
+const report = await Zerobus.inspect({
+  checkpoint: './data/ingest.sqlite',
+  targets: { orders: { format: 'delta', path: './data/orders' } },
+});
+for (const target of report.targets) {
+  console.log(target.target, target.status, target.action);
+}
+~~~
+
+Inspection leaves the checkpoint and tables as they are. A clean checkpoint opens in place. After an abrupt stop, keep the SQLite sidecars alongside the database and allow temporary space for a private copy of the database and its recovery journal.
+
+| Status | Next step |
+| --- | --- |
+| `ready` | Start the writer with this checkpoint. |
+| `queued` | Start the writer to publish pending requests. |
+| `published` | Start the writer to record receipts for the group already on the table, then drain the rest. |
+| `unbound` | Confirm a new target name before starting the writer to register it. |
+| `missing-target` | Restore the original target configuration for pending work. |
+| `target-changed` | Reconnect the original table or give a replacement table a fresh target name. |
+| `table-behind` | Restore the table history that contains the latest confirmed receipt. |
+| `checkpoint-behind` | Restore the newer checkpoint that matches the table’s stream sequence. |
+| `history-mismatch` | Restore the table and checkpoint together and verify the recorded ingestion history. |
+| `unavailable` | Check table access and retained Delta commits, then inspect again. |
+
+The CLI exits with code 0 for the first four statuses, 2 when a target needs attention and 1 for command or checkpoint errors, including an active writer. The API returns `ok: true` for exit code 0 and throws for command or checkpoint errors. The report describes ingestion history at inspection time. The writer checks it again when it starts.
+
+`confirmed` records the first request sequence and receipt version of the last acknowledged group. `pending` counts queued requests, rows and bytes. Its `group` shows the sequence, request count and attempted Delta version once a batch has formed. `publishedVersion` identifies an interrupted group’s original commit. All sequences and versions are decimal strings.
+
+`tableVersion` includes other writers’ commits. Compare `confirmed` with the stream’s `marker` to track this writer. Iceberg stores a sequence and snapshot ID. Delta stores a sequence with `version: null`. When Delta expires a marker, inspection checks the original log entry and reports `marker: null`. The report contains only progress metadata and recovery instructions.
+
 ## Recover pending writes
 
 1. Each request enters SQLite before table publication. A lock database grants one process ownership of the checkpoint. The operating system releases the lock on process exit.
@@ -130,7 +175,9 @@ Enable local file access for a trusted catalog with a shared local warehouse. Th
 3. A successful commit replaces queued payloads with durable fingerprints and receipts. A restart opens the same checkpoint, checks table identities, resolves pending writes and then accepts new work. Existing versions, markers and the original batch grouping protect retries across process exits.
 4. Preserve the checkpoint, its SQLite sidecars, table identity, stream properties and transaction history through recovery. Use a fresh target name or checkpoint for a replacement table. Keep local table storage and the checkpoint synchronized in backups. Each destination commits independently.
 
-Use **await bus.getReceipt(target, key)** to look up a committed request. A lookup or replay reads current table metadata and compares the table UUID with the checkpoint. A replacement returns TARGET_CHANGED (HTTP 409). A temporary metadata outage returns UNAVAILABLE. Each receipt identifies the original commit, including after later updates or deletes.
+Use **await bus.getReceipt(target, key)** to look up a committed request. A lookup or replay checks the table UUID and the latest acknowledged ingestion progress. Each receipt identifies the original commit, including after later updates or deletes.
+
+Restore the table and checkpoint together. Zerobus compares the Iceberg stream sequence and snapshot ID or the Delta transaction sequence and table version with the checkpoint. Keep the most recent acknowledged Delta log entry available when using transaction expiry. A temporary metadata outage returns UNAVAILABLE. A table replacement or a detected history mismatch returns TARGET_CHANGED (HTTP 409). Restore the matching history and reopen the writer to resume queued requests. Startup also recognizes a commit that reached the table just before the writer could save its receipt.
 
 After a lost acknowledgment, resubmit the original key and payload. The clients retry transient unary calls twice by default with a 30-second deadline per attempt. Set retries and timeoutMs to tune this behavior. A temporary storage outage returns UNAVAILABLE after writer retries. The durable queue remains available to the next retry, flush or restart. If recovery needs an expired Delta commit, restore the log history before reopening the writer. Keep receipt history for the required deduplication period. The checkpoint grows with the number of distinct accepted keys.
 

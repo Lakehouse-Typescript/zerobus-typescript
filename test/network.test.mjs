@@ -7,7 +7,9 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { Client, credentials, Metadata, status } from '@grpc/grpc-js';
 import { ZerobusClient, ZerobusGrpcClient } from 'zerobus-typescript';
+import { service } from '../dist/transport.js';
 import { fixture, row, key } from './helpers.mjs';
 
 const token = 'integration-test';
@@ -98,6 +100,60 @@ test('both protocols authenticate and validate before writing', async (t) => {
   assert.equal((await post(ndjson, { 'content-type': 'application/x-ndjson' })).status, 200);
   assert.equal((await post('{"rows":[{"id":3,"name":"other"}]}')).status, 409);
   assert.deepEqual(await rows(), [row, { id: 4n, name: 'ok' }]);
+});
+
+test('lossy wire numbers leave the queue and retry receipts untouched', async (t) => {
+  const { open, rows } = await fixture(t);
+  const bus = await open();
+  const { url, grpcAddress } = await bus.listen({ token, grpcPort: 0 });
+  const post = (body, type = 'application/json') =>
+    fetch(url + '/v1/ingest/orders', { method: 'POST', headers: { ...headers, 'content-type': type }, body });
+  const rounded = '{"id":1.0000000000000001,"name":"A"}';
+  const valid = '{"id":1,"name":"A"}';
+  const json = (row) => '{"rows":[' + row + ']}';
+  const initial = bus.stats();
+  for (const response of [
+    await post(json(rounded)),
+    await post(valid + '\n{"id":1e-400,"name":"B"}\n', 'application/x-ndjson'),
+  ]) {
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).code, 'INVALID_ARGUMENT');
+  }
+
+  // Supply raw JSON directly, before a JavaScript client can round the number.
+  const rpc = new Client(grpcAddress, credentials.createInsecure());
+  t.after(() => rpc.close());
+  const metadata = new Metadata();
+  metadata.set('authorization', headers.authorization);
+  const method = service.Append;
+  const request = {
+    target: 'orders',
+    idempotencyKey: headers['idempotency-key'],
+    rowsJson: Buffer.from('[' + rounded + ']'),
+  };
+  await assert.rejects(
+    new Promise((resolve, reject) => {
+      rpc.makeUnaryRequest(
+        method.path,
+        method.requestSerialize,
+        method.responseDeserialize,
+        request,
+        metadata,
+        (error, receipt) => (error ? reject(error) : resolve(receipt)),
+      );
+    }),
+    { code: status.INVALID_ARGUMENT },
+  );
+  assert.deepEqual(bus.stats(), initial);
+  assert.equal(await bus.getReceipt('orders', request.idempotencyKey), undefined);
+  assert.deepEqual(await rows(), []);
+
+  const first = await (await post(json(valid))).json();
+  assert.equal(first.duplicate, false);
+  assert.equal((await post(json(rounded))).status, 400);
+  const retry = await post('{"id":10e-1,"name":"A"}', 'application/x-ndjson');
+  assert.deepEqual(await retry.json(), { ...first, duplicate: true });
+  assert.deepEqual(await rows(), [{ id: 1n, name: 'A' }]);
 });
 
 test('CLI serves a configured table, writes over HTTP and reads stats', { timeout: 180000 }, async (t) => {

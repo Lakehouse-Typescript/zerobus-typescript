@@ -26,11 +26,46 @@ export interface Group {
   rows: Row[];
   attempt: string | null;
 }
-interface Counts {
+export interface Progress {
+  sequence: bigint;
+  version: string;
+}
+export interface Counts {
   requests: number;
   rows: number;
   bytes: number;
 }
+
+// Coalesced requests share a version. The first ID in the last committed
+// group is the sequence stored on the table, even across older checkpoints.
+export function lastConfirmed(db: DatabaseSync, name: string): Progress | undefined {
+  let last: Progress | undefined;
+  for (const row of db
+    .prepare('SELECT id,version FROM queue WHERE target=? AND version IS NOT NULL ORDER BY id DESC')
+    .iterate(name)) {
+    if (last && last.version !== row.version) break;
+    last = { sequence: BigInt(row.id as number), version: String(row.version) };
+  }
+  return last;
+}
+
+export function firstPending(db: DatabaseSync, name: string) {
+  const row = db
+    .prepare('SELECT groupId,attempt FROM queue WHERE target=? AND version IS NULL ORDER BY id LIMIT 1')
+    .get(name);
+  if (row?.groupId == null) return;
+  return { sequence: BigInt(row.groupId as number), attempt: row.attempt as string | null };
+}
+
+export function pendingCounts(db: DatabaseSync, name?: string): Counts {
+  return db
+    .prepare(
+      'SELECT count(*) requests, coalesce(sum(rowCount),0) AS rows, coalesce(sum(size),0) AS bytes FROM queue WHERE version IS NULL' +
+        (name === undefined ? '' : ' AND target=?'),
+    )
+    .get(...(name === undefined ? [] : [name])) as unknown as Counts;
+}
+
 function identityError(name: string) {
   return new ZerobusError(
     'TARGET_CHANGED',
@@ -40,6 +75,7 @@ function identityError(name: string) {
 export class Checkpoint {
   readonly #db: DatabaseSync;
   readonly #lock: DatabaseSync;
+  readonly #confirmed = new Map<string, Progress>();
   constructor(path: string) {
     const filename = resolve(path);
     mkdirSync(dirname(filename), { recursive: true });
@@ -62,7 +98,9 @@ export class Checkpoint {
             'id INTEGER PRIMARY KEY AUTOINCREMENT,target TEXT NOT NULL REFERENCES targets(name),requestKey TEXT NOT NULL,' +
             'hash TEXT NOT NULL,rowCount INTEGER NOT NULL,size INTEGER NOT NULL,payload TEXT,version TEXT,' +
             'groupId INTEGER, individual INTEGER NOT NULL DEFAULT 0,attempt TEXT,UNIQUE(target,requestKey));' +
-            'CREATE INDEX IF NOT EXISTS pending ON queue(target,id) WHERE version IS NULL;CREATE INDEX IF NOT EXISTS batches ON queue(groupId) WHERE groupId IS NOT NULL;',
+            'CREATE INDEX IF NOT EXISTS pending ON queue(target,id) WHERE version IS NULL;' +
+            'CREATE INDEX IF NOT EXISTS batches ON queue(groupId) WHERE groupId IS NOT NULL;' +
+            'CREATE INDEX IF NOT EXISTS receipts ON queue(target,id) WHERE version IS NOT NULL;',
         );
       } catch (error) {
         this.#lock.close();
@@ -87,7 +125,15 @@ export class Checkpoint {
       .run(name, identity, 'zerobus.' + randomUUID());
     const target = this.#db.prepare('SELECT * FROM targets WHERE name=?').get(name)!;
     if (target.identity !== identity) throw identityError(name);
+    const last = lastConfirmed(this.#db, name);
+    if (last) this.#confirmed.set(name, last);
     return String(target.stream);
+  }
+  confirmed(name: string) {
+    return this.#confirmed.get(name);
+  }
+  firstPending(name: string) {
+    return firstPending(this.#db, name);
   }
   pendingTargets(): string[] {
     return this.#db
@@ -96,11 +142,7 @@ export class Checkpoint {
       .map((r) => String(r.target));
   }
   counts(): Counts {
-    return this.#db
-      .prepare(
-        'SELECT count(*) requests, coalesce(sum(rowCount),0) AS rows, coalesce(sum(size),0) AS bytes FROM queue WHERE version IS NULL',
-      )
-      .get() as unknown as Counts;
+    return pendingCounts(this.#db);
   }
   get(target: string, key: string): Entry | undefined {
     return this.#db
@@ -167,6 +209,7 @@ export class Checkpoint {
         'UPDATE queue SET version=?,payload=NULL,attempt=NULL,groupId=NULL WHERE groupId=? AND version IS NULL',
       )
       .run(version, group.id);
+    this.#confirmed.set(group.entries[0]!.target, { sequence: BigInt(group.id), version });
   }
   invalid(group: Group) {
     // A malformed request may have been coalesced with valid ones. Retry its

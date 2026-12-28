@@ -8,6 +8,7 @@
 | Stream records | [ZerobusGrpcClient.stream](GUIDE.md#send-records) | Reuse a bidirectional RPC and receive an ordered receipt per batch. |
 | Accept web producers | [ZerobusClient](GUIDE.md#send-records) | Send JSON or NDJSON over authenticated HTTP. Read receipts across protocols. |
 | Use catalog-managed tables | [Iceberg REST targets](GUIDE.md#connect-a-catalog) | Commit table data and ingestion progress in one catalog transaction. |
+| Inspect a checkpoint | [Zerobus.inspect and CLI](GUIDE.md#inspect-a-stopped-checkpoint) | Compare receipts and pending groups with table history before restarting. |
 | Recover writes | [Checkpoint and replay](GUIDE.md#recover-pending-writes) | Store queued payloads, stable commit groups, fingerprints and receipts in SQLite. Recover after interrupted publication. |
 | Manage load | [Batch settings](GUIDE.md#manage-load) | Bound rows, request bytes and pending work. Combine small writes and isolate schema violations. |
 | Operate a service | [CLI](GUIDE.md#serve-tables) | Configure named targets, bearer authorization and TLS. Read queue statistics and drain on shutdown. |

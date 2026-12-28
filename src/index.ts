@@ -10,3 +10,4 @@ export { type IngestOptions, type Receipt, encodeRows, decodeRows } from './code
 export { ZerobusError, isZerobusError, type ZerobusErrorCode } from './errors.js';
 export type { Target } from './targets.js';
 export type { ListenOptions, ZerobusServer } from './server.js';
+export type { CheckpointInspection, RecoveryStatus, TargetInspection } from './inspect.js';

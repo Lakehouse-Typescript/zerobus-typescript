@@ -3,8 +3,9 @@ import { FileStorage, getDeltaErrorCode, openTable, type DeltaStorage } from 'de
 import { getIcebergErrorCode } from 'iceberg-typescript';
 import type { RestCatalog, TableIdentifier } from 'iceberg-typescript/rest';
 import { LocalTable } from 'iceberg-typescript/table';
-import type { Checkpoint, Group } from './checkpoint.js';
+import type { Checkpoint, Group, Progress } from './checkpoint.js';
 import type { Row } from './codec.js';
+import { checkSequence, deltaHistory, icebergMarker, verifyIceberg } from './history.js';
 import { invalid, ZerobusError } from './errors.js';
 
 export type Target =
@@ -44,7 +45,8 @@ async function writeRows<T>(write: () => Promise<T>): Promise<T> {
   try {
     return await write();
   } catch (error) {
-    const code = getDeltaErrorCode(error) ?? getIcebergErrorCode(error);
+    // Older table writers report schema mismatches as INVALID_ARGUMENT.
+    const code: string | undefined = getDeltaErrorCode(error) ?? getIcebergErrorCode(error);
     if (code === 'INVALID_ARGUMENT' || code === 'SCHEMA_MISMATCH')
       throw new ZerobusError('INVALID_ARGUMENT', 'Row validation failed against the target schema.', {
         cause: error,
@@ -53,11 +55,19 @@ async function writeRows<T>(write: () => Promise<T>): Promise<T> {
   }
 }
 async function deltaSink(name: string, storage: DeltaStorage, db: Checkpoint): Promise<Sink> {
-  const uuid = (await openTable(storage)).metadata.id;
+  const initial = await openTable(storage);
+  const uuid = initial.metadata.id;
   const appId = db.bind(name, 'delta:' + uuid);
+  const history = deltaHistory(storage, appId);
+  const confirmed = db.confirmed(name);
+  await history.verify(initial, confirmed);
+  checkSequence(confirmed, initial.transactionVersion(appId), db.firstPending(name)?.sequence);
   async function open() {
+    // A concurrent append can advance the checkpoint while this read is in flight.
+    const confirmed = db.confirmed(name);
     const table = await openTable(storage);
     if (table.metadata.id !== uuid) changed();
+    await history.verify(table, confirmed);
     return table;
   }
   return {
@@ -66,26 +76,9 @@ async function deltaSink(name: string, storage: DeltaStorage, db: Checkpoint): P
     },
     async append(group) {
       const table = await open();
-      const previous = table.transactionVersion(appId);
       const sequence = BigInt(group.id);
-      if (previous !== undefined && previous > sequence) changed();
-      if (group.attempt !== null) {
-        const expected = BigInt(group.attempt);
-        if (table.version < expected - 1n) changed();
-        if (previous === sequence) return group.attempt;
-        if (table.version >= expected) {
-          // A short retention policy may have expired the transaction marker.
-          // Read the exact attempted commit before allowing a second append.
-          // Missing history leaves the request queued for operator recovery.
-          const path = '_delta_log/' + String(expected).padStart(20, '0') + '.json';
-          const raw = await storage.read(path);
-          for (const line of new TextDecoder('utf8', { fatal: true }).decode(raw).split('\n')) {
-            if (!line.trim()) continue;
-            const { txn } = JSON.parse(line);
-            if (txn?.appId === appId && String(txn.version) === String(sequence)) return group.attempt;
-          }
-        }
-      } else if (previous === sequence) changed();
+      const published = await history.published(table, sequence, group.attempt);
+      if (published !== undefined) return published;
       checkRows(group.rows, table.schema.fields);
       // Retain the attempted version before I/O so recovery can identify a
       // completed append even after unrelated writers advance the table.
@@ -106,35 +99,49 @@ interface IceState {
   properties(): Readonly<Record<string, string>>;
   readonly schema: { readonly fields: readonly { name: string; type: unknown }[] };
 }
+export function icebergSource(target: Extract<Target, { format: 'iceberg' }>) {
+  const local = 'path' in target ? resolve(target.path) : undefined;
+  const remote =
+    'catalog' in target ? { catalog: target.catalog, table: structuredClone(target.table) } : undefined;
+  const open = () => (remote ? remote.catalog.openTable(remote.table) : LocalTable.open(local!));
+  return { local, remote, open };
+}
 async function icebergSink(
   name: string,
   target: Extract<Target, { format: 'iceberg' }>,
   db: Checkpoint,
 ): Promise<Sink> {
-  const local = 'path' in target ? resolve(target.path) : undefined;
-  const remote =
-    'catalog' in target ? { catalog: target.catalog, table: structuredClone(target.table) } : undefined;
-  const open = () => (remote ? remote.catalog.openTable(remote.table) : LocalTable.open(local!));
-  const uuid = (await open()).uuid();
+  const { local, remote, open } = icebergSource(target);
+  const initial = await open();
+  const uuid = initial.uuid();
   if (!uuid) invalid('Iceberg ingestion requires a table UUID.');
   const stream = db.bind(name, 'iceberg:' + uuid);
-  function check(table: IceState, group: Group): string | undefined {
+  function verify(table: IceState, confirmed: Progress | undefined): Progress | undefined {
     if (table.uuid() !== uuid) changed();
-    const marker = table.properties()[stream];
-    if (marker !== undefined) {
-      if (!/^\d+:\d+$/.test(marker)) changed();
-      const [sequence, snapshot] = marker.split(':');
-      if (BigInt(sequence!) > BigInt(group.id)) changed();
-      if (Number(sequence) === group.id) return snapshot!;
+    const marker = icebergMarker(table.properties()[stream]);
+    verifyIceberg(marker, confirmed);
+    return marker;
+  }
+  const confirmed = db.confirmed(name);
+  checkSequence(confirmed, verify(initial, confirmed)?.sequence, db.firstPending(name)?.sequence);
+  function check(table: IceState, group: Group): string | undefined {
+    const marker = verify(table, db.confirmed(name));
+    if (marker) {
+      if (marker.sequence > BigInt(group.id)) changed();
+      if (marker.sequence === BigInt(group.id)) return marker.version;
     }
     checkRows(group.rows, table.schema.fields);
   }
   return {
     async verifyIdentity() {
-      if ((await open()).uuid() !== uuid) changed();
+      const confirmed = db.confirmed(name);
+      verify(await open(), confirmed);
     },
     async append(group) {
-      const snapshotSummary = { 'zerobus.stream': stream, 'zerobus.sequence': String(group.id) };
+      const appendOptions = (expectedSnapshotId: bigint | null) => ({
+        snapshotSummary: { 'zerobus.stream': stream, 'zerobus.sequence': String(group.id) },
+        expectedSnapshotId,
+      });
       let version: string | undefined;
       if (remote) {
         await remote.catalog.transaction(
@@ -142,12 +149,8 @@ async function icebergSink(
           async (tx) => {
             version = check(tx.table, group);
             if (version) return;
-            await writeRows(() =>
-              tx.append(group.rows, {
-                snapshotSummary,
-                expectedSnapshotId: tx.table.currentSnapshot()?.['snapshot-id'] ?? null,
-              }),
-            );
+            const options = appendOptions(tx.table.currentSnapshot()?.['snapshot-id'] ?? null);
+            await writeRows(() => tx.append(group.rows, options));
             version = String(tx.table.currentSnapshot()!['snapshot-id']);
             tx.updateProperties({ [stream]: group.id + ':' + version });
           },
@@ -158,12 +161,8 @@ async function icebergSink(
         version = check(table, group);
         if (version) return version;
         await table.transaction(async (tx) => {
-          await writeRows(() =>
-            tx.table.append(group.rows, {
-              snapshotSummary,
-              expectedSnapshotId: table.currentSnapshot()?.['snapshot-id'] ?? null,
-            }),
-          );
+          const options = appendOptions(table.currentSnapshot()?.['snapshot-id'] ?? null);
+          await writeRows(() => tx.table.append(group.rows, options));
           version = String(tx.table.currentSnapshot()!['snapshot-id']);
           await tx.table.updateProperties({ [stream]: group.id + ':' + version });
         });
@@ -174,14 +173,21 @@ async function icebergSink(
   };
 }
 
-export async function connect(name: string, target: Target, db: Checkpoint): Promise<Sink> {
+export function resolveTarget(name: string, target: Target) {
   if (!target || typeof target !== 'object') invalid('Expected a table configuration for ' + name);
   if ('path' in target && (typeof target.path !== 'string' || !target.path.trim()))
     invalid('Supply a table path for ' + name);
   if (target.format === 'delta' && ('storage' in target || 'path' in target)) {
-    return deltaSink(name, 'storage' in target ? target.storage : new FileStorage(resolve(target.path)), db);
+    return {
+      format: 'delta' as const,
+      storage: 'storage' in target ? target.storage : new FileStorage(resolve(target.path)),
+    };
   }
-  if (target.format === 'iceberg' && ('catalog' in target || 'path' in target))
-    return icebergSink(name, target, db);
+  if (target.format === 'iceberg' && ('catalog' in target || 'path' in target)) return target;
   invalid('Supply an Iceberg or Delta table for ' + name);
+}
+
+export async function connect(name: string, target: Target, db: Checkpoint): Promise<Sink> {
+  const source = resolveTarget(name, target);
+  return source.format === 'delta' ? deltaSink(name, source.storage, db) : icebergSink(name, source, db);
 }

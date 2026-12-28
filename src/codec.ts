@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { invalid } from './errors.js';
+import { invalid, ZerobusError } from './errors.js';
 
 export type Row = Record<string, unknown>;
 export interface IngestOptions {
@@ -30,13 +30,17 @@ function plain(value: unknown): value is Row {
   );
 }
 
+function checkNumber(value: number) {
+  if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)))
+    invalid('Use a finite number or an exact bigint.');
+}
+
 // Sorting record fields makes a retried request insensitive to JSON object key order.
 function encode(value: unknown, depth: number): unknown {
   if (depth > 64) invalid('Rows may nest up to 64 levels.');
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
   if (typeof value === 'number') {
-    if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)))
-      invalid('Use a finite number or an exact bigint.');
+    checkNumber(value);
     if (Object.is(value, -0)) return { $zerobus: ['negativeZero'] };
     return value;
   }
@@ -70,7 +74,30 @@ export function encodeRows(rows: readonly object[]): string {
   );
 }
 
-function revive(_: string, value: unknown) {
+// Compare decimal values without expanding exponents. JSON.parse already checked the syntax.
+function decimalForm(token: string): string {
+  const [, sign, whole, fraction = '', exponent = '0'] = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(
+    token,
+  )!;
+  const digits = whole! + fraction;
+  const first = digits.search(/[1-9]/);
+  if (first < 0) return '0';
+  let end = digits.length;
+  while (digits[end - 1] === '0') end--;
+  const power = Number(exponent) - fraction.length + (digits.length - end);
+  return sign + digits.slice(first, end) + 'e' + power;
+}
+
+function revive(_: string, value: unknown, context?: { source?: string }) {
+  if (typeof value === 'number') {
+    checkNumber(value);
+    // Detect rounding before the parsed rows become a retry fingerprint.
+    const source = context?.source;
+    const encoded = String(value);
+    if (!source || (source !== encoded && decimalForm(source) !== decimalForm(encoded)))
+      invalid('Use a JSON number that preserves its decimal value, or send an exact string or bigint.');
+    return value;
+  }
   if (!plain(value) || !Object.hasOwn(value, '$zerobus')) return value;
   const tag = value.$zerobus;
   if (Object.keys(value).length !== 1 || !Array.isArray(tag)) invalid('Invalid typed value.');
@@ -98,7 +125,8 @@ export function parseJson(raw: string | Uint8Array): unknown {
   try {
     const body = typeof raw === 'string' ? raw : new TextDecoder('utf-8', { fatal: true }).decode(raw);
     return JSON.parse(body, revive);
-  } catch {
+  } catch (error) {
+    if (error instanceof ZerobusError) throw error;
     invalid('Expected UTF-8 JSON and valid typed fields.');
   }
 }

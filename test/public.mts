@@ -1,5 +1,13 @@
 import type { RestCatalog } from 'iceberg-typescript/rest';
-import { Zerobus, ZerobusClient, ZerobusGrpcClient, type Receipt } from 'zerobus-typescript';
+import {
+  Zerobus,
+  ZerobusClient,
+  ZerobusGrpcClient,
+  type Receipt,
+  type RecoveryStatus,
+  type CheckpointInspection,
+  type TargetInspection,
+} from 'zerobus-typescript';
 export async function writes(checkpoint: string, catalog: RestCatalog, path: string, token: string) {
   const bus = await Zerobus.open({
     checkpoint,
@@ -24,4 +32,14 @@ export async function writes(checkpoint: string, catalog: RestCatalog, path: str
   await Zerobus.open({ checkpoint, targets: { events: { format: 'other', path } } });
   await bus.close();
   return receipt;
+}
+
+export async function inspect(checkpoint: string, path: string) {
+  const report: CheckpointInspection = await Zerobus.inspect({
+    checkpoint,
+    targets: { orders: { format: 'delta', path } },
+  });
+  const orders: TargetInspection = report.targets[0]!;
+  const status: RecoveryStatus = orders.status;
+  return { status, sequence: orders.confirmed?.sequence, action: orders.action };
 }

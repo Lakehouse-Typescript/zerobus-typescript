@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { buffer } from 'node:stream/consumers';
+import type { TableIdentifier } from 'iceberg-typescript/rest';
 import { invalid } from './errors.js';
 
 const command = basename(process.argv[1] ?? 'zerobus').replace(/^cli\.js$/, 'zerobus');
@@ -13,6 +14,7 @@ const usage = [
     command +
     ' ingest (--url URL | --grpc HOST:PORT) --target NAME --key KEY [--file PATH] [--ndjson]',
   '       ' + command + ' stats --url URL',
+  '       ' + command + ' inspect --config config.json',
   '',
   'Set ZEROBUS_TOKEN for service authentication. Input defaults to a JSON array on stdin.',
   '  --host HOST          HTTP and gRPC host, default 127.0.0.1',
@@ -24,7 +26,7 @@ const usage = [
   '  --version            Print package version',
 ].join('\n');
 
-async function configuration(path: string) {
+async function configuration(path: string, inspecting = false) {
   const config = JSON.parse(await readFile(path, 'utf8'));
   const root = dirname(resolve(path));
   if (
@@ -44,10 +46,20 @@ async function configuration(path: string) {
     else if ('catalogUrl' in target && typeof target.catalogUrl === 'string' && 'table' in target) {
       const { RestCatalog } = await import('iceberg-typescript/rest');
       const token = process.env.ICEBERG_BEARER_TOKEN;
-      const catalog = await RestCatalog.connect(target.catalogUrl, {
-        ...(token && { token }),
-        allowLocalFileIO: 'allowLocalFileIO' in target && target.allowLocalFileIO === true,
-      });
+      const url = target.catalogUrl;
+      const connect = () =>
+        RestCatalog.connect(url, {
+          ...(token && { token }),
+          allowLocalFileIO: 'allowLocalFileIO' in target && target.allowLocalFileIO === true,
+        });
+      // A catalog outage affects one inspection result. Keep all other targets visible.
+      const catalog = inspecting
+        ? {
+            async openTable(table: TableIdentifier) {
+              return (await connect()).openTable(table);
+            },
+          }
+        : await connect();
       Object.assign(target, { catalog });
     } else invalid('Supply a table path or an Iceberg catalogUrl and table identifier.');
   }
@@ -82,8 +94,19 @@ async function main() {
       command + ' ' + JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version,
     );
   const op = positionals[0];
-  if (positionals.length !== 1 || !['serve', 'ingest', 'stats'].includes(op!))
-    invalid('Choose serve, ingest or stats. See --help.');
+  if (positionals.length !== 1 || !['serve', 'ingest', 'stats', 'inspect'].includes(op!))
+    invalid('Choose serve, ingest, stats or inspect. See --help.');
+  if (op === 'inspect') {
+    if (!v.config) invalid('Supply --config.');
+    const { Zerobus } = await import('./bus.js');
+    const config = await configuration(v.config, true).catch(() =>
+      invalid('Check the configuration file and catalog connection.'),
+    );
+    const report = await Zerobus.inspect(config);
+    console.log(JSON.stringify(report));
+    if (!report.ok) process.exitCode = 2;
+    return;
+  }
   const token = process.env.ZEROBUS_TOKEN;
   if (!token) invalid('Set ZEROBUS_TOKEN.');
   if (op === 'serve') {

@@ -4,6 +4,7 @@ import { checkKey, checkTarget, digest, encodeRows, type IngestOptions, type Rec
 import { bounded, failure, invalid, ZerobusError } from './errors.js';
 import { serve, type ListenOptions, type ZerobusServer } from './server.js';
 import { connect, type Sink, type Target } from './targets.js';
+import { inspectCheckpoint, type CheckpointInspection } from './inspect.js';
 
 export interface ZerobusOptions {
   readonly checkpoint: string;
@@ -35,6 +36,17 @@ export interface Stats {
   retries: number;
 }
 
+function checkOptions(options: ZerobusOptions) {
+  if (
+    !options ||
+    typeof options.checkpoint !== 'string' ||
+    !options.checkpoint.trim() ||
+    options.checkpoint === ':memory:'
+  )
+    invalid('Provide a durable SQLite checkpoint path.');
+  if (!options.targets || !Object.keys(options.targets).length) invalid('Supply at least one target.');
+}
+
 export class Zerobus {
   readonly #db: Checkpoint;
   readonly #sinks = new Map<string, Sink>();
@@ -51,14 +63,7 @@ export class Zerobus {
   #closing?: Promise<void>;
   readonly maxBatchBytes: number;
   private constructor(options: ZerobusOptions) {
-    if (
-      !options ||
-      typeof options.checkpoint !== 'string' ||
-      !options.checkpoint.trim() ||
-      options.checkpoint === ':memory:'
-    )
-      invalid('Provide a durable SQLite checkpoint path.');
-    if (!options.targets || !Object.keys(options.targets).length) invalid('Supply at least one target.');
+    checkOptions(options);
     this.#linger = bounded(options.lingerMs ?? 5, 'lingerMs', 0);
     this.#maxRequests = bounded(options.maxPendingRequests ?? 1000, 'maxPendingRequests');
     this.#maxBytes = bounded(options.maxPendingBytes ?? 64 * 1024 * 1024, 'maxPendingBytes');
@@ -82,6 +87,12 @@ export class Zerobus {
       rejected: 0,
       retries: 0,
     };
+  }
+
+  /** Compare a stopped checkpoint with its tables before resuming ingestion. */
+  static async inspect(options: ZerobusOptions): Promise<CheckpointInspection> {
+    checkOptions(options);
+    return inspectCheckpoint(options);
   }
 
   static async open(options: ZerobusOptions): Promise<Zerobus> {

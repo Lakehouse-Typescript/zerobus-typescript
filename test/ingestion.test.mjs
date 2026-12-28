@@ -246,3 +246,48 @@ test('typed row codec preserves nested bytes, dates and signed integers and reje
   assert.throws(() => decodeRows('[{"id":{"$zerobus":["bigint","nan"]}}]'), ZerobusError);
   assert.throws(() => decodeRows(new Uint8Array([255])), ZerobusError);
 });
+
+test('JSON numbers keep their decimal value and signed zero through row encoding', () => {
+  const encoded =
+    '[{"values":[-0,-0.0e+5,0,0e-999999,0.100,123.450e-2,5e-324,-2.2250738585072014e-308,' +
+    '9007199254740991,-9007199254740991.0,{"$zerobus":["bigint","9223372036854775807"]},"1e-400"]}]';
+  const rows = decodeRows(encoded);
+  assert.deepEqual(rows[0].values, [
+    -0,
+    -0,
+    0,
+    0,
+    0.1,
+    1.2345,
+    Number.MIN_VALUE,
+    -2.2250738585072014e-308,
+    Number.MAX_SAFE_INTEGER,
+    Number.MIN_SAFE_INTEGER,
+    9223372036854775807n,
+    '1e-400',
+  ]);
+  assert.deepEqual(decodeRows(encodeRows(rows)), rows);
+});
+
+test('row decoding rejects nested numbers that overflow, round or exceed the safe integer range', () => {
+  for (const token of [
+    '9007199254740992',
+    '-9007199254740993',
+    '9007199254740991.1',
+    '1.0000000000000001',
+    '-0.10000000000000001',
+    '1234567890123456789e-16',
+    '1e-400',
+    '-1e-400',
+    '4e-324',
+    '1e309',
+    '-1e309',
+    '1.7976931348623157e308',
+  ]) {
+    assert.throws(
+      () => decodeRows('[{"values":[{"amount":' + token + '}]}]'),
+      { code: 'INVALID_ARGUMENT' },
+      token,
+    );
+  }
+});

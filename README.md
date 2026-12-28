@@ -45,6 +45,6 @@ try {
 
 ## Guides
 
-[Run a server](GUIDE.md#serve-tables) · [Use HTTP and gRPC](GUIDE.md#send-records) · [Write through an Iceberg REST catalog](GUIDE.md#connect-a-catalog) · [Recover pending writes](GUIDE.md#recover-pending-writes) · [Development](GUIDE.md#development)
+[Run a server](GUIDE.md#serve-tables) · [Use HTTP and gRPC](GUIDE.md#send-records) · [Write through an Iceberg REST catalog](GUIDE.md#connect-a-catalog) · [Inspect a checkpoint](GUIDE.md#inspect-a-stopped-checkpoint) · [Recover pending writes](GUIDE.md#recover-pending-writes) · [Development](GUIDE.md#development)
 
 This independent implementation uses the [Zerobus v1 protocol](proto/zerobus.proto) defined in this repository. Its direct ingestion model takes inspiration from [Databricks Zerobus Ingest](https://docs.databricks.com/aws/en/ingestion/zerobus-concepts).
