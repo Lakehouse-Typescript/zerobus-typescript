@@ -135,6 +135,6 @@ export function decodeRows(raw: string | Uint8Array): Row[] {
   if (!Array.isArray(rows) || !rows.length || !rows.every(plain)) invalid('Expected an array of records.');
   return rows;
 }
-export function digest(body: string): string {
+export function digest(body: string | Uint8Array): string {
   return createHash('sha256').update(body).digest('hex');
 }

@@ -4,8 +4,8 @@ import { getIcebergErrorCode } from 'iceberg-typescript';
 import type { RestCatalog, TableIdentifier } from 'iceberg-typescript/rest';
 import { LocalTable } from 'iceberg-typescript/table';
 import type { Checkpoint, Group, Progress } from './checkpoint.js';
-import type { Row } from './codec.js';
-import { checkSequence, deltaHistory, icebergMarker, verifyIceberg } from './history.js';
+import { digest, type Row } from './codec.js';
+import { checkSequence, deltaHistory, deltaLogPath, icebergMarker, verifyIceberg } from './history.js';
 import { invalid, ZerobusError } from './errors.js';
 
 export type Target =
@@ -54,20 +54,57 @@ async function writeRows<T>(write: () => Promise<T>): Promise<T> {
     throw error;
   }
 }
+// Observe a single table operation without mutating a shared storage adapter.
+// Bind methods to the original receiver for adapters with private fields.
+function trackLog(
+  storage: DeltaStorage,
+  confirmed: Progress | undefined,
+  beforeCreate?: (version: string, hash: string) => void,
+) {
+  const previous = confirmed && deltaLogPath(confirmed.version);
+  let bytes: Uint8Array | undefined;
+  const read: DeltaStorage['read'] = async (key, range, signal) => {
+    const raw = await storage.read(key, range, signal);
+    if (key === previous && !range) bytes = raw;
+    return raw;
+  };
+  const create: DeltaStorage['create'] =
+    storage.create &&
+    (async (key, data) => {
+      const match = /^_delta_log\/(\d{20})\.json$/.exec(key);
+      if (match) beforeCreate?.(String(BigInt(match[1]!)), digest(data));
+      return storage.create!(key, data);
+    });
+  const tracked = new Proxy<DeltaStorage>(Object.create(storage), {
+    get(_, key) {
+      if (key === 'read') return read;
+      if (key === 'create') return create;
+      const value = Reflect.get(storage, key);
+      return typeof value === 'function' ? value.bind(storage) : value;
+    },
+  });
+  return { storage: tracked, previousBytes: () => bytes };
+}
+
 async function deltaSink(name: string, storage: DeltaStorage, db: Checkpoint): Promise<Sink> {
   const initial = await openTable(storage);
   const uuid = initial.metadata.id;
-  const appId = db.bind(name, 'delta:' + uuid);
+  const appId = db.bind(name, 'delta:' + uuid, initial.version);
   const history = deltaHistory(storage, appId);
-  const confirmed = db.confirmed(name);
-  await history.verify(initial, confirmed);
-  checkSequence(confirmed, initial.transactionVersion(appId), db.firstPending(name)?.sequence);
-  async function open() {
+  await history.recover(initial, db.confirmed(name), db.firstPending(name), db.deltaStart(name));
+  async function open(group?: Group) {
     // A concurrent append can advance the checkpoint while this read is in flight.
     const confirmed = db.confirmed(name);
-    const table = await openTable(storage);
+    // Pin the exact bytes before the log becomes visible, including when
+    // publication succeeds but the writer exits before recording receipts.
+    const tracked = trackLog(
+      storage,
+      confirmed,
+      group && ((version, hash) => db.attempt(group, version, hash)),
+    );
+    const table = await openTable(tracked.storage);
     if (table.metadata.id !== uuid) changed();
-    await history.verify(table, confirmed);
+    await history.verify(table, confirmed, tracked.previousBytes());
     return table;
   }
   return {
@@ -75,21 +112,26 @@ async function deltaSink(name: string, storage: DeltaStorage, db: Checkpoint): P
       await open();
     },
     async append(group) {
-      const table = await open();
+      const table = await open(group);
       const sequence = BigInt(group.id);
-      const published = await history.published(table, sequence, group.attempt);
-      if (published !== undefined) return published;
+      const published = await history.published(table, {
+        sequence,
+        attempt: group.attempt,
+        deltaHash: group.deltaHash,
+      });
+      if (published !== undefined) {
+        group.deltaHash = published.deltaHash;
+        return published.version;
+      }
       checkRows(group.rows, table.schema.fields);
-      // Retain the attempted version before I/O so recovery can identify a
-      // completed append even after unrelated writers advance the table.
-      db.attempt(group, String(table.version + 1n));
       const written = await writeRows(() =>
         table.append(group.rows, {
           transaction: { appId, version: sequence },
           retries: 0,
         }),
       );
-      return String(written.version);
+      if (group.attempt !== String(written.version) || !group.deltaHash) changed();
+      return group.attempt;
     },
   };
 }

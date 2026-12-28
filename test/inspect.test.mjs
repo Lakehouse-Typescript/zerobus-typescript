@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { copyFile, cp, readFile, readdir, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { FileStorage, openTable } from 'delta-typescript';
@@ -163,6 +164,222 @@ test('inspection distinguishes Delta transaction expiry from lost history and de
   assert.equal(detected.targets[0].status, 'published');
   assert.equal(detected.targets[0].marker, null);
   assert.equal(detected.targets[0].publishedVersion, String(written.version));
+});
+
+async function expireMarker(path) {
+  const table = await (
+    await openTable(path)
+  ).setProperties({
+    'delta.setTransactionRetentionDuration': 'interval 0 seconds',
+  });
+  return table.append([{ id: 42n, name: 'external' }]);
+}
+
+for (const state of ['confirmed', 'interrupted', 'legacy']) {
+  test('Delta detects a fork that reuses the stream sequence (' + state + ')', async (t) => {
+    const { root, path, options, open } = await fixture(t);
+    await (await open()).close();
+    const branch = join(root, 'branch');
+    const checkpoint = join(root, 'branch.sqlite');
+    await cp(path, branch, { recursive: true });
+    await copyFile(options.checkpoint, checkpoint);
+    if (state === 'interrupted') {
+      const crash = run('./crash.mjs', 'committed', JSON.stringify(options));
+      assert.equal(crash.status, 42, crash.stderr);
+    } else {
+      const writer = await open();
+      await Promise.all([
+        writer.ingest('orders', [row], key),
+        writer.ingest('orders', [{ ...row, id: 2n }], { idempotencyKey: 'batch-2' }),
+      ]);
+      await writer.close();
+    }
+    if (state === 'legacy') {
+      // Legacy receipts still identify the exact version of their transaction.
+      const old = new DatabaseSync(options.checkpoint);
+      old.exec('ALTER TABLE queue DROP COLUMN deltaHash');
+      old.close();
+      assert.equal((await unchanged(root, options)).targets[0].status, 'ready');
+      await (await openTable(branch)).append([{ id: 5n, name: 'external' }]);
+    }
+    const fork = await open({ checkpoint, targets: { orders: { format: 'delta', path: branch } } });
+    const other = [
+      { id: 3n, name: 'branch' },
+      { id: 4n, name: 'branch' },
+    ];
+    const receipt = await fork.ingest('orders', other, { idempotencyKey: 'other' });
+    assert.equal(receipt.version, state === 'legacy' ? '2' : '1');
+    await fork.close();
+    const live = state === 'confirmed' ? await open() : undefined;
+    await rename(path, path + '.original');
+    await rename(branch, path);
+    if (live) {
+      await assert.rejects(live.getReceipt('orders', key.idempotencyKey), { code: 'TARGET_CHANGED' });
+      await assert.rejects(live.ingest('orders', [row], key), { code: 'TARGET_CHANGED' });
+      await live.close();
+    }
+    for (const expired of [false, true]) {
+      if (expired) await expireMarker(path);
+      const report = await unchanged(root, options);
+      assert.equal(report.ok, false);
+      assert.equal(report.targets[0].marker?.sequence ?? null, expired ? null : '1');
+      assert.equal(report.targets[0].status, 'history-mismatch');
+      assert.equal(report.targets[0].publishedVersion, null);
+      await assert.rejects(Zerobus.open(options), { code: 'TARGET_CHANGED' });
+    }
+    await rename(path, branch);
+    await rename(path + '.original', path);
+    const restored = await open();
+    assert.equal((await restored.getReceipt('orders', key.idempotencyKey)).version, '1');
+    await restored.ingest('orders', other, { idempotencyKey: 'new' });
+    await restored.close();
+    assert.equal((await unchanged(root, options)).targets[0].status, 'ready');
+  });
+}
+
+test('Delta requires the confirmed JSON commit even when a checkpoint retains its marker', async (t) => {
+  const { root, path, options, open } = await fixture(t);
+  const bus = await open();
+  const receipt = await bus.ingest('orders', [row], key);
+  await (await openTable(path)).checkpoint();
+  const log = join(path, '_delta_log', receipt.version.padStart(20, '0') + '.json');
+  await rename(log, join(root, 'confirmed.json'));
+  await assert.rejects(bus.getReceipt('orders', key.idempotencyKey), { code: 'UNAVAILABLE' });
+  await bus.close();
+  const result = await unchanged(root, options);
+  assert.equal(result.targets[0].marker.sequence, '1');
+  assert.equal(result.targets[0].status, 'unavailable');
+  await assert.rejects(Zerobus.open(options), { code: 'UNAVAILABLE' });
+  await rename(join(root, 'confirmed.json'), log);
+  await (await open()).close();
+});
+
+test('Delta bounds concurrent log reads and reports the earliest conflict first', async (t) => {
+  const { root, path, options, open } = await fixture(t);
+  const writer = await open();
+  await writer.close();
+  const checkpoint = join(root, 'earlier.sqlite');
+  await copyFile(options.checkpoint, checkpoint);
+  const next = await open();
+  await next.ingest('orders', [row], key);
+  await next.close();
+  let table = await expireMarker(path);
+  for (let i = 0; i < 9; i++) table = await table.append([{ id: BigInt(i), name: 'external' }]);
+  await table.checkpoint();
+  let active = 0,
+    peak = 0,
+    reads = 0;
+  class Logs extends FileStorage {
+    async read(key, ...args) {
+      if (!key.endsWith('.json')) return super.read(key, ...args);
+      reads++;
+      peak = Math.max(peak, ++active);
+      try {
+        if (key.endsWith('02.json')) throw new Error('later failure');
+        await new Promise((resolve) => setImmediate(resolve));
+        return await super.read(key, ...args);
+      } finally {
+        active--;
+      }
+    }
+  }
+  const targets = { orders: { format: 'delta', storage: new Logs(path) } };
+  const report = await unchanged(root, { ...options, checkpoint, targets });
+  assert.equal(report.targets[0].status, 'checkpoint-behind');
+  assert.ok(peak > 1 && peak <= 8);
+  assert.ok(reads <= 8);
+  assert.equal(active, 0);
+});
+
+for (const state of ['before first receipt', 'after a receipt', 'legacy binding']) {
+  test('Delta rejects a stale backup ' + state + ' after transaction expiry', async (t) => {
+    const { root, open, options, path, rows } = await fixture(t);
+    const first = await open();
+    if (state === 'after a receipt') await first.ingest('orders', [row], key);
+    await first.close();
+    const backup = { ...options, checkpoint: join(root, 'backup.sqlite') };
+    await copyFile(options.checkpoint, backup.checkpoint);
+    if (state === 'legacy binding') {
+      const old = new DatabaseSync(backup.checkpoint);
+      old.exec('DROP TABLE delta_starts');
+      old.close();
+      assert.equal((await unchanged(root, backup)).targets[0].status, 'ready');
+    }
+
+    const next = await open();
+    const batch = [{ id: 2n, name: 'second' }];
+    const id = { idempotencyKey: 'second' };
+    const written = await next.ingest('orders', batch, id);
+    await next.close();
+    await expireMarker(path);
+    const stale = await unchanged(root, backup);
+    assert.equal(stale.ok, false);
+    assert.equal(stale.targets[0].status, 'checkpoint-behind');
+    assert.equal(stale.targets[0].marker, null);
+    await assert.rejects(Zerobus.open(backup), { code: 'TARGET_CHANGED' });
+    assert.equal((await unchanged(root, backup)).targets[0].status, 'checkpoint-behind');
+
+    const current = await open();
+    assert.deepEqual(await current.ingest('orders', batch, id), { ...written, duplicate: true });
+    assert.deepEqual(
+      (await rows()).filter((r) => r.id === 2n),
+      batch,
+    );
+  });
+}
+
+test('Delta requires continuous log evidence after binding and skips earlier commits', async (t) => {
+  const { root, open, path, options } = await fixture(t);
+  const previous = await (await openTable(path)).append([row]);
+  await (await open()).close();
+  const intervening = await previous.append([{ id: 2n, name: 'other writer' }]);
+  const latest = await expireMarker(path);
+  await latest.checkpoint();
+  const log = (version) => join(path, '_delta_log', String(version).padStart(20, '0') + '.json');
+  await rename(log(previous.version), join(root, 'before-binding.json'));
+  assert.equal((await unchanged(root, options)).targets[0].status, 'ready');
+  await (await open()).close();
+  await rename(log(intervening.version), join(root, 'after-binding.json'));
+  const blocked = await unchanged(root, options);
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.targets[0].status, 'unavailable');
+  await assert.rejects(Zerobus.open(options), { code: 'UNAVAILABLE' });
+});
+
+test('Delta matches the exact interrupted attempt and checks for later writes after expiry', async (t) => {
+  const { root, open, options, path, rows } = await fixture(t);
+  const crash = run('./crash.mjs', 'committed', JSON.stringify(options));
+  assert.equal(crash.status, 42, crash.stderr);
+  const published = String((await openTable(path)).version);
+  const external = await (await openTable(path)).append([{ id: 3n, name: 'other' }]);
+  const backup = { ...options, checkpoint: join(root, 'pending.sqlite') };
+  const db = new DatabaseSync(options.checkpoint);
+  db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+  db.close();
+  await copyFile(options.checkpoint, backup.checkpoint);
+  for (const expired of [false, true]) {
+    if (expired) await expireMarker(path);
+    for (const attempt of [null, String(external.version)]) {
+      const wrong = new DatabaseSync(backup.checkpoint);
+      wrong.prepare('UPDATE queue SET attempt=? WHERE id=groupId').run(attempt);
+      wrong.close();
+      const mismatch = await unchanged(root, backup);
+      assert.equal(mismatch.targets[0].status, 'history-mismatch');
+      assert.equal(mismatch.targets[0].publishedVersion, null);
+      await assert.rejects(Zerobus.open(backup), { code: 'TARGET_CHANGED' });
+    }
+  }
+  await copyFile(options.checkpoint, backup.checkpoint);
+  const resumed = await open();
+  assert.equal((await resumed.getReceipt('orders', key.idempotencyKey)).version, published);
+  assert.equal((await rows()).length, 4);
+  await resumed.ingest('orders', [{ id: 4n, name: 'later' }], { idempotencyKey: 'later' });
+  await resumed.close();
+  const stale = await unchanged(root, backup);
+  assert.equal(stale.targets[0].marker, null);
+  assert.equal(stale.targets[0].status, 'checkpoint-behind');
+  assert.equal(stale.targets[0].publishedVersion, null);
+  await assert.rejects(Zerobus.open(backup), { code: 'TARGET_CHANGED' });
 });
 
 test('inspection reports a changed Iceberg history alongside healthy targets and sanitizes server errors', async (t) => {

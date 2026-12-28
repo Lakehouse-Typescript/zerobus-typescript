@@ -19,16 +19,24 @@ interface Pending extends Entry {
   groupId: number | null;
   individual: number;
   attempt: string | null;
+  deltaHash: string | null;
 }
 export interface Group {
   id: number;
   entries: Entry[];
   rows: Row[];
   attempt: string | null;
+  deltaHash: string | null;
 }
 export interface Progress {
   sequence: bigint;
   version: string;
+  deltaHash?: string | null;
+}
+
+// Read-only inspection can encounter a checkpoint from before commit hashes.
+function hasDeltaHash(db: DatabaseSync) {
+  return Boolean(db.prepare("SELECT 1 FROM pragma_table_info('queue') WHERE name='deltaHash'").get());
 }
 export interface Counts {
   requests: number;
@@ -41,20 +49,42 @@ export interface Counts {
 export function lastConfirmed(db: DatabaseSync, name: string): Progress | undefined {
   let last: Progress | undefined;
   for (const row of db
-    .prepare('SELECT id,version FROM queue WHERE target=? AND version IS NOT NULL ORDER BY id DESC')
+    .prepare(
+      `SELECT id,version,${hasDeltaHash(db) ? 'deltaHash' : 'NULL'} AS deltaHash
+      FROM queue WHERE target=? AND version IS NOT NULL ORDER BY id DESC`,
+    )
     .iterate(name)) {
     if (last && last.version !== row.version) break;
-    last = { sequence: BigInt(row.id as number), version: String(row.version) };
+    last = {
+      sequence: BigInt(row.id as number),
+      version: String(row.version),
+      deltaHash: row.deltaHash as string | null,
+    };
   }
   return last;
 }
 
 export function firstPending(db: DatabaseSync, name: string) {
   const row = db
-    .prepare('SELECT groupId,attempt FROM queue WHERE target=? AND version IS NULL ORDER BY id LIMIT 1')
+    .prepare(
+      `SELECT groupId,attempt,${hasDeltaHash(db) ? 'deltaHash' : 'NULL'} AS deltaHash
+      FROM queue WHERE target=? AND version IS NULL ORDER BY id LIMIT 1`,
+    )
     .get(name);
   if (row?.groupId == null) return;
-  return { sequence: BigInt(row.groupId as number), attempt: row.attempt as string | null };
+  return {
+    sequence: BigInt(row.groupId as number),
+    attempt: row.attempt as string | null,
+    deltaHash: row.deltaHash as string | null,
+  };
+}
+
+// Older checkpoints may predate the first receipt and carry just a stream ID.
+// In that case the first possible append is the commit after table creation.
+export function deltaStart(db: DatabaseSync, name: string): bigint {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='delta_starts'").get()) return 0n;
+  const saved = db.prepare('SELECT version FROM delta_starts WHERE target=?').get(name);
+  return saved ? BigInt(String(saved.version)) : 0n;
 }
 
 export function pendingCounts(db: DatabaseSync, name?: string): Counts {
@@ -94,14 +124,16 @@ export class Checkpoint {
         db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;');
         db.exec(
           'CREATE TABLE IF NOT EXISTS targets (name TEXT PRIMARY KEY, identity TEXT NOT NULL, stream TEXT NOT NULL);' +
+            'CREATE TABLE IF NOT EXISTS delta_starts (target TEXT PRIMARY KEY REFERENCES targets(name),version TEXT NOT NULL);' +
             'CREATE TABLE IF NOT EXISTS queue (' +
             'id INTEGER PRIMARY KEY AUTOINCREMENT,target TEXT NOT NULL REFERENCES targets(name),requestKey TEXT NOT NULL,' +
             'hash TEXT NOT NULL,rowCount INTEGER NOT NULL,size INTEGER NOT NULL,payload TEXT,version TEXT,' +
-            'groupId INTEGER, individual INTEGER NOT NULL DEFAULT 0,attempt TEXT,UNIQUE(target,requestKey));' +
+            'groupId INTEGER, individual INTEGER NOT NULL DEFAULT 0,attempt TEXT,deltaHash TEXT,UNIQUE(target,requestKey));' +
             'CREATE INDEX IF NOT EXISTS pending ON queue(target,id) WHERE version IS NULL;' +
             'CREATE INDEX IF NOT EXISTS batches ON queue(groupId) WHERE groupId IS NOT NULL;' +
             'CREATE INDEX IF NOT EXISTS receipts ON queue(target,id) WHERE version IS NOT NULL;',
         );
+        if (!hasDeltaHash(db)) db.exec('ALTER TABLE queue ADD COLUMN deltaHash TEXT');
       } catch (error) {
         this.#lock.close();
         throw error;
@@ -119,10 +151,14 @@ export class Checkpoint {
       this.#lock.close();
     }
   }
-  bind(name: string, identity: string): string {
-    this.#db
+  bind(name: string, identity: string, deltaVersion?: bigint): string {
+    const { changes } = this.#db
       .prepare('INSERT OR IGNORE INTO targets VALUES (?,?,?)')
       .run(name, identity, 'zerobus.' + randomUUID());
+    // Only a newly allocated stream can safely skip the table's prior commits.
+    // An interrupted bind uses the same conservative fallback as a legacy one.
+    if (changes && deltaVersion !== undefined)
+      this.#db.prepare('INSERT INTO delta_starts VALUES (?,?)').run(name, String(deltaVersion));
     const target = this.#db.prepare('SELECT * FROM targets WHERE name=?').get(name)!;
     if (target.identity !== identity) throw identityError(name);
     const last = lastConfirmed(this.#db, name);
@@ -131,6 +167,9 @@ export class Checkpoint {
   }
   confirmed(name: string) {
     return this.#confirmed.get(name);
+  }
+  deltaStart(name: string) {
+    return deltaStart(this.#db, name);
   }
   firstPending(name: string) {
     return firstPending(this.#db, name);
@@ -197,26 +236,37 @@ export class Checkpoint {
         .prepare('UPDATE queue SET groupId=? WHERE target=? AND version IS NULL AND id BETWEEN ? AND ?')
         .run(id, target, id, entries.at(-1)!.id);
     }
-    return { id, entries, rows: entries.flatMap((e) => decodeRows(e.payload)), attempt: first.attempt };
+    return {
+      id,
+      entries,
+      rows: entries.flatMap((e) => decodeRows(e.payload)),
+      attempt: first.attempt,
+      deltaHash: first.deltaHash,
+    };
   }
-  attempt(group: Group, version: string) {
-    this.#db.prepare('UPDATE queue SET attempt=? WHERE id=?').run(version, group.id);
+  attempt(group: Group, version: string, deltaHash: string) {
+    this.#db.prepare('UPDATE queue SET attempt=?,deltaHash=? WHERE id=?').run(version, deltaHash, group.id);
     group.attempt = version;
+    group.deltaHash = deltaHash;
   }
   complete(group: Group, version: string) {
     this.#db
       .prepare(
-        'UPDATE queue SET version=?,payload=NULL,attempt=NULL,groupId=NULL WHERE groupId=? AND version IS NULL',
+        'UPDATE queue SET version=?,payload=NULL,attempt=NULL,deltaHash=CASE WHEN id=groupId THEN ? END,groupId=NULL WHERE groupId=? AND version IS NULL',
       )
-      .run(version, group.id);
-    this.#confirmed.set(group.entries[0]!.target, { sequence: BigInt(group.id), version });
+      .run(version, group.deltaHash, group.id);
+    this.#confirmed.set(group.entries[0]!.target, {
+      sequence: BigInt(group.id),
+      version,
+      deltaHash: group.deltaHash,
+    });
   }
   invalid(group: Group) {
     // A malformed request may have been coalesced with valid ones. Retry its
     // neighbors individually before rejecting a single invalid submission.
     if (group.entries.length > 1) {
       this.#db
-        .prepare('UPDATE queue SET groupId=NULL,individual=1,attempt=NULL WHERE groupId=?')
+        .prepare('UPDATE queue SET groupId=NULL,individual=1,attempt=NULL,deltaHash=NULL WHERE groupId=?')
         .run(group.id);
     } else {
       this.#db.prepare('DELETE FROM queue WHERE id=? AND version IS NULL').run(group.id);

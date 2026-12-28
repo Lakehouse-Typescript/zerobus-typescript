@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { openTable } from 'delta-typescript';
 import type { ZerobusOptions } from './bus.js';
-import { firstPending, lastConfirmed, pendingCounts, type Counts } from './checkpoint.js';
+import { deltaStart, firstPending, lastConfirmed, pendingCounts, type Counts } from './checkpoint.js';
 import { checkTarget } from './codec.js';
 import { ZerobusError } from './errors.js';
 import { checkSequence, deltaHistory, HistoryConflict, icebergMarker, verifyIceberg } from './history.js';
@@ -141,10 +141,8 @@ async function inspectTarget(
       const marker = table.transactionVersion(stream);
       if (marker !== undefined) report.marker = { sequence: String(marker), version: null };
       const history = deltaHistory(source.storage, stream);
-      await history.verify(table, confirmed);
-      checkSequence(confirmed, marker, group?.sequence);
-      if (group)
-        report.publishedVersion = (await history.published(table, group.sequence, group.attempt)) ?? null;
+      report.publishedVersion =
+        (await history.recover(table, confirmed, group, deltaStart(db, name)))?.version ?? null;
     } else {
       const table = await icebergSource(source).open();
       const head = table.currentSnapshot();

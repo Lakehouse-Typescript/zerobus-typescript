@@ -187,6 +187,44 @@ test('a failed storage operation keeps the batch available for replay', async (t
   assert.deepEqual(await rows(), [row]);
 });
 
+test('Delta pins each new attempt across a conflict and a lost acknowledgement', async (t) => {
+  const { path, open, rows } = await fixture(t);
+  const external = { id: 7n, name: 'external' };
+  const reads = [];
+  class Storage extends FileStorage {
+    #attempts = 0;
+    async read(key, ...rest) {
+      if (key.endsWith('.json')) reads.push(key);
+      return super.read(key, ...rest);
+    }
+    async create(key, body) {
+      if (!key.endsWith('.json')) return super.create(key, body);
+      if (++this.#attempts === 1) {
+        await (await openTable(path)).append([external]);
+        return false;
+      }
+      const result = await super.create(key, body);
+      if (this.#attempts === 2) throw new Error('Lost acknowledgement');
+      return result;
+    }
+  }
+  const storage = Object.freeze(new Storage(path));
+  const bus = await open({ targets: { orders: { format: 'delta', storage } } });
+  const receipt = await bus.ingest('orders', [row], key);
+  assert.equal(receipt.version, '2');
+  assert.equal(bus.stats().retries, 2);
+  assert.deepEqual(await rows(), [external, row]);
+  reads.length = 0;
+  await bus.ingest('orders', [row], { idempotencyKey: 'next' });
+  // The normal append reuses the previous log read and fingerprints the new
+  // commit before sending it to storage.
+  assert.equal(reads.filter((key) => key.endsWith('02.json')).length, 1);
+  assert.equal(reads.filter((key) => key.endsWith('03.json')).length, 0);
+  await bus.close();
+  const resumed = await open();
+  assert.deepEqual(await resumed.getReceipt('orders', key.idempotencyKey), { ...receipt, duplicate: true });
+});
+
 test('Iceberg REST transaction handles a lost acknowledgement after a catalog commit', async (t) => {
   const root = await temporary(t);
   const store = await SQLiteCatalog.open(':memory:', { warehouse: join(root, 'warehouse') });

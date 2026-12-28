@@ -166,7 +166,7 @@ The CLI exits with code 0 for the first four statuses, 2 when a target needs att
 
 `confirmed` records the first request sequence and receipt version of the last acknowledged group. `pending` counts queued requests, rows and bytes. Its `group` shows the sequence, request count and attempted Delta version once a batch has formed. `publishedVersion` identifies an interrupted group’s original commit. All sequences and versions are decimal strings.
 
-`tableVersion` includes other writers’ commits. Compare `confirmed` with the stream’s `marker` to track this writer. Iceberg stores a sequence and snapshot ID. Delta stores a sequence with `version: null`. When Delta expires a marker, inspection checks the original log entry and reports `marker: null`. The report contains only progress metadata and recovery instructions.
+`tableVersion` includes other writers’ commits. Compare `confirmed` with the stream’s `marker` to track this writer. Iceberg stores a sequence and snapshot ID. Delta stores a sequence with `version: null`. When Delta expires a marker, inspection reports `marker: null` and checks the transaction log for later writes from this stream. The report contains only progress metadata and recovery instructions.
 
 ## Recover pending writes
 
@@ -177,7 +177,13 @@ The CLI exits with code 0 for the first four statuses, 2 when a target needs att
 
 Use **await bus.getReceipt(target, key)** to look up a committed request. A lookup or replay checks the table UUID and the latest acknowledged ingestion progress. Each receipt identifies the original commit, including after later updates or deletes.
 
-Restore the table and checkpoint together. Zerobus compares the Iceberg stream sequence and snapshot ID or the Delta transaction sequence and table version with the checkpoint. Keep the most recent acknowledged Delta log entry available when using transaction expiry. A temporary metadata outage returns UNAVAILABLE. A table replacement or a detected history mismatch returns TARGET_CHANGED (HTTP 409). Restore the matching history and reopen the writer to resume queued requests. Startup also recognizes a commit that reached the table just before the writer could save its receipt.
+Restore the table and checkpoint together. Zerobus compares the Iceberg stream sequence and snapshot ID or the Delta transaction sequence and table version with the checkpoint. A temporary metadata outage returns UNAVAILABLE. A table replacement or a detected history mismatch returns TARGET_CHANGED (HTTP 409). Restore the matching history and reopen the writer to resume queued requests.
+
+For Delta, retain the original JSON commits for the latest confirmed receipt and any interrupted attempt, including while the transaction marker is live. Zerobus saves a fingerprint of the exact commit bytes in SQLite before publishing them. Startup, inspection and receipt lookup verify the latest confirmed commit against the table. Recovery also verifies the attempted commit before acknowledging an interrupted group. This distinguishes two copies of a table that reused the same stream, sequence and version. Older checkpoints use the recorded version, stream and sequence until the next publication adds a fingerprint.
+
+When a transaction marker expires, keep the JSON log from the latest confirmed receipt through the current table version. Before the first receipt, keep every commit after the target was registered. Older checkpoints that predate registration tracking use version 1 as the first possible append.
+
+Inspection and startup check that range once when the marker is absent. Only commits from this stream affect recovery. For example, if a backup records version 8 and the stream also acknowledged version 12, inspection reports `checkpoint-behind` even after the transaction marker expires. Restore the checkpoint containing the version 12 receipt before resuming.
 
 After a lost acknowledgment, resubmit the original key and payload. The clients retry transient unary calls twice by default with a 30-second deadline per attempt. Set retries and timeoutMs to tune this behavior. A temporary storage outage returns UNAVAILABLE after writer retries. The durable queue remains available to the next retry, flush or restart. If recovery needs an expired Delta commit, restore the log history before reopening the writer. Keep receipt history for the required deduplication period. The checkpoint grows with the number of distinct accepted keys.
 
