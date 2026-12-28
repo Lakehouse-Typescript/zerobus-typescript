@@ -1,0 +1,24 @@
+syntax = "proto3";
+
+package zerobus.v1;
+
+// Each receipt acknowledges an entire committed request. Resend the same key
+// and rows after a lost response to retrieve the original receipt.
+service Ingest {
+  rpc Append(Batch) returns (Receipt);
+  rpc Stream(stream Batch) returns (stream Receipt);
+}
+
+message Batch {
+  string target = 1;
+  string idempotency_key = 2;
+  bytes rows_json = 3;
+}
+
+message Receipt {
+  string target = 1;
+  string idempotency_key = 2;
+  uint32 row_count = 3;
+  string version = 4;
+  bool duplicate = 5;
+}

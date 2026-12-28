@@ -1,0 +1,160 @@
+# Ingestion guide
+
+[Quick start](README.md) · [Capabilities](FEATURES.md) · [Working example](examples/orders.mjs)
+
+## Serve tables
+
+Create the destination tables with their intended schemas. In this example, each table has a long column named id and a string column named region. Save the following as config.json. Paths resolve relative to that file.
+
+~~~json
+{
+  "checkpoint": "data/ingest.sqlite",
+  "targets": {
+    "orders": { "format": "delta", "path": "data/orders" },
+    "archive": { "format": "iceberg", "path": "data/archive" }
+  },
+  "lingerMs": 10,
+  "maxBatchRows": 10000
+}
+~~~
+
+Set a shared bearer token in the server and producer environments. From a built checkout, start the service with the following commands.
+
+~~~sh
+export ZEROBUS_TOKEN="$(openssl rand -hex 32)"
+node dist/cli.js serve --config config.json --port 8080 --grpc-port 8081
+~~~
+
+The service prints its bound addresses. The installed commands are **zerobus**, **zerobus-ts** and **zerobus-typescript**. Each includes help and version information. SIGTERM and SIGINT close the listeners and flush the queue. Use a dedicated checkpoint per running service.
+
+The default host is 127.0.0.1. Set both --tls-cert and --tls-key to serve HTTPS and encrypted gRPC on a remote interface. Supply a PEM certificate chain and private key. A token grants ingestion access to every configured target and access to receipts and counters. Keep the configuration and checkpoint directory private. Use separate service configurations for independent access policies.
+
+## Send records
+
+The HTTP client and gRPC client share the same calling convention and receipts.
+
+~~~ts
+import { ZerobusClient, ZerobusGrpcClient } from 'zerobus-typescript';
+
+const token = process.env.ZEROBUS_TOKEN!;
+const client = new ZerobusClient({ url: 'http://127.0.0.1:8080', token });
+const rpc = new ZerobusGrpcClient({ address: '127.0.0.1:8081', token });
+const rows = [{ id: 9007199254740993n, region: 'west' }];
+const request = { idempotencyKey: 'orders-1' };
+
+try {
+  console.log(await client.ingest('orders', rows, request));
+  console.log(await rpc.ingest('orders', rows, request));
+  const stream = rpc.stream([{ target: 'archive', rows, ...request }]);
+  for await (const receipt of stream) console.log(receipt);
+} finally {
+  rpc.close();
+}
+~~~
+
+Set the gRPC client's tls option to true for platform trust or supply a root certificate as a Buffer. The [service definition](proto/zerobus.proto) ships under the package export zerobus-typescript/proto. Use the zerobus.v1.Ingest service with Append or Stream. Supply authorization metadata in bearer form, and put the UTF-8 JSON rows array in rows_json. Stream acknowledges requests in order and naturally waits for the receiver to read each response. Resume an interrupted stream with the outstanding keys.
+
+The CLI takes an array on stdin or from --file. Use --ndjson for one record per line.
+
+~~~sh
+echo '[{"id":"9007199254740993","region":"west"}]' | \
+  node dist/cli.js ingest --url http://127.0.0.1:8080 --target orders --key orders-2
+
+echo '{"id":2,"region":"east"}' | \
+  node dist/cli.js ingest --grpc 127.0.0.1:8081 --target archive --key orders-3 --ndjson
+
+node dist/cli.js stats --url http://127.0.0.1:8080
+~~~
+
+For a direct HTTP request, send the bearer token and an Idempotency-Key. A key consists of 1–256 visible ASCII characters. Scope keys to a target and keep each request's row order stable. Field order within records can change across retries.
+
+~~~sh
+curl --fail http://127.0.0.1:8080/v1/ingest/orders \
+  -H "Authorization: Bearer $ZEROBUS_TOKEN" \
+  -H "Idempotency-Key: orders-4" \
+  -H "Content-Type: application/json" \
+  -d '{"rows":[{"id":4,"region":"north"}]}'
+~~~
+
+| Request | Result |
+| --- | --- |
+| POST /v1/ingest/{target} | A committed receipt with target, idempotencyKey, rowCount, version and duplicate |
+| GET /v1/ingest/{target} with Idempotency-Key | The stored receipt, or HTTP 404 for an outstanding or unknown key |
+| GET /v1/stats | Pending requests, rows, bytes and process counters |
+
+POST also accepts application/x-ndjson. Every response uses JSON. A decimal version string identifies the Delta commit or Iceberg snapshot. Coalesced requests share one version. The duplicate field marks a previously submitted key. A different payload under that key returns HTTP 409.
+
+### Value encoding
+
+Use the destination schema to select field names and values. The writers validate types, required fields and table constraints. Top-level long fields accept signed decimal strings. Use the exported encodeRows and decodeRows functions for nested values. The reserved $zerobus field represents typed transport values.
+
+| JavaScript | JSON representation |
+| --- | --- |
+| 9007199254740993n | {"$zerobus":["bigint","9007199254740993"]} |
+| Date at midnight UTC | {"$zerobus":["date","2026-01-01T00:00:00.000Z"]} |
+| Uint8Array containing 0 and 255 | {"$zerobus":["binary","AP8="]} |
+
+Use finite numbers, safe integers, plain records, arrays and the tagged types above. Keep record nesting within 64 levels. Malformed input or an invalid row returns HTTP 400. Each request defines one validation unit. When a combined batch contains an invalid request, the writer retries each neighbor independently.
+
+## Connect a catalog
+
+Pass a configured RestCatalog and table identifier to the library. Choose the catalog's storage provider and credentials in the [Iceberg guide](https://github.com/Lakehouse-Typescript/iceberg-typescript/blob/main/docs/rest-catalogs.md).
+
+~~~ts
+import { RestCatalog } from 'iceberg-typescript/rest';
+import { Zerobus } from 'zerobus-typescript';
+
+const catalog = await RestCatalog.connect(process.env.ICEBERG_CATALOG_URL!, {
+  token: process.env.ICEBERG_BEARER_TOKEN!,
+  allowLocalFileIO: true,
+});
+const bus = await Zerobus.open({
+  checkpoint: './data/sales.sqlite',
+  targets: {
+    sales: { format: 'iceberg', catalog, table: { namespace: ['demo'], name: 'orders' } },
+  },
+});
+try {
+  await bus.ingest('sales', [{ id: 1, region: 'west' }], { idempotencyKey: 'web-1' });
+} finally {
+  await bus.close();
+}
+~~~
+
+Enable local file access for a trusted catalog with a shared local warehouse. The CLI accepts an Iceberg target with catalogUrl, table and allowLocalFileIO, and reads ICEBERG_BEARER_TOKEN. For remote Delta stores the library accepts a DeltaStorage object in the target's storage field. Configure a storage provider that supports atomic file creation.
+
+## Recover pending writes
+
+1. Each request enters SQLite before table publication. A lock database grants one process ownership of the checkpoint. The operating system releases the lock on process exit.
+2. The writer selects a prefix for each target and records its exact membership. The Delta writer stores a transaction identifier with the data in the same log version. The Iceberg writer publishes an append and a stream checkpoint property in one metadata transaction. The snapshot summary also records the stream and sequence.
+3. A successful commit replaces queued payloads with durable fingerprints and receipts. A restart opens the same checkpoint, checks table identities, resolves pending writes and then accepts new work. Existing versions, markers and the original batch grouping protect retries across process exits.
+4. Preserve the checkpoint, its SQLite sidecars, table identity, stream properties and transaction history through recovery. Use a fresh target name or checkpoint for a replacement table. Keep local table storage and the checkpoint synchronized in backups. Each destination commits independently.
+
+Use **await bus.getReceipt(target, key)** to look up a committed request. A lookup or replay reads current table metadata and compares the table UUID with the checkpoint. A replacement returns TARGET_CHANGED (HTTP 409). A temporary metadata outage returns UNAVAILABLE. Each receipt identifies the original commit, including after later updates or deletes.
+
+After a lost acknowledgment, resubmit the original key and payload. The clients retry transient unary calls twice by default with a 30-second deadline per attempt. Set retries and timeoutMs to tune this behavior. A temporary storage outage returns UNAVAILABLE after writer retries. The durable queue remains available to the next retry, flush or restart. If recovery needs an expired Delta commit, restore the log history before reopening the writer. Keep receipt history for the required deduplication period. The checkpoint grows with the number of distinct accepted keys.
+
+## Manage load
+
+| Option | Default | Purpose |
+| --- | ---: | --- |
+| lingerMs | 5 | Time for requests on an idle target to share a commit |
+| maxBatchRows | 10,000 | Row limit per request and table commit |
+| maxBatchBytes | 4 MiB | Canonical JSON budget per request and combined commit |
+| maxPendingRequests | 1,000 | Queued requests across targets |
+| maxPendingBytes | 64 MiB | Queued payload bytes across targets |
+| retries | 3 | Additional attempts for transient publication failures |
+
+Set maxInFlight on bus.listen() to bound concurrent requests across HTTP and gRPC. The default is 32 per listener. HTTP accepts up to maxBatchBytes plus 1 KiB for the envelope. An oversized request returns HTTP 413. Queue saturation returns HTTP 429. Retry transient failures with the original key and exponential backoff. Use bus.stats() for current queue depth and process counts. Call bus.flush() to drain writes immediately, server.close() to stop a listener, and bus.close() to close all listeners and drain the writer. Each process maintains independent counters.
+
+## Development
+
+~~~sh
+npm ci
+npm test
+npm run format:check
+npm run example
+npm pack
+~~~
+
+The local suite uses temporary Delta and Iceberg tables, a REST catalog, HTTP and gRPC listeners, CLI subprocesses and forced exits around publication. The public type checks cover embedded writers, catalog targets and both clients.

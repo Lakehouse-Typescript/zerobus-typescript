@@ -1,0 +1,74 @@
+{
+  "name": "zerobus-typescript",
+  "version": "0.1.0",
+  "description": "Stream rows over HTTP and gRPC directly into Apache Iceberg and Delta Lake with durable batching and retry receipts.",
+  "keywords": [
+    "zerobus",
+    "ingestion",
+    "apache-iceberg",
+    "delta-lake",
+    "grpc",
+    "streaming",
+    "typescript",
+    "lakehouse"
+  ],
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lakehouse-Typescript/zerobus-typescript.git"
+  },
+  "homepage": "https://github.com/Lakehouse-Typescript/zerobus-typescript#readme",
+  "bugs": {
+    "url": "https://github.com/Lakehouse-Typescript/zerobus-typescript/issues"
+  },
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "type": "module",
+  "files": [
+    "dist",
+    "proto",
+    "examples",
+    "FEATURES.md",
+    "GUIDE.md"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./errors": {
+      "types": "./dist/errors.d.ts",
+      "default": "./dist/errors.js"
+    },
+    "./proto": "./proto/zerobus.proto",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "zerobus": "dist/cli.js",
+    "zerobus-ts": "dist/cli.js",
+    "zerobus-typescript": "dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.test.json",
+    "test": "npm run build && npm run typecheck && node --test 'test/*.test.mjs'",
+    "example": "npm run build && node examples/orders.mjs",
+    "format": "prettier --write src test examples package.json",
+    "format:check": "prettier --check src test examples package.json",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": ">=1.12.0",
+    "@grpc/proto-loader": ">=0.7.0",
+    "delta-typescript": ">=0.5.0",
+    "iceberg-typescript": ">=0.9.0"
+  },
+  "devDependencies": {
+    "@types/node": ">=22.15.0",
+    "prettier": ">=3.0.0",
+    "typescript": ">=5.9.0"
+  }
+}
