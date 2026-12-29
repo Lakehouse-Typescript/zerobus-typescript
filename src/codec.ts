@@ -22,7 +22,7 @@ export function checkKey(key: string) {
     invalid('Supply an Idempotency-Key of 1 to 256 printable ASCII characters without spaces.');
 }
 
-function plain(value: unknown): value is Row {
+export function plain(value: unknown): value is Row {
   return (
     value !== null &&
     typeof value === 'object' &&
@@ -51,7 +51,14 @@ function encode(value: unknown, depth: number): unknown {
   }
   if (value instanceof Date && Number.isFinite(value.getTime()))
     return { $zerobus: ['date', value.toISOString()] };
-  if (value instanceof Uint8Array) return { $zerobus: ['binary', Buffer.from(value).toString('base64')] };
+  if (value instanceof Uint8Array) {
+    const bytes = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+    return { $zerobus: ['binary', bytes.toString('base64')] };
+  }
+  if (value instanceof Map) {
+    const pairs = Array.from(value, ([key, item]) => [encode(key, depth + 1), encode(item, depth + 1)]);
+    return { $zerobus: ['map', pairs] };
+  }
   if (Array.isArray(value)) return Array.from(value, (v) => encode(v, depth + 1));
   if (plain(value)) {
     if (Object.hasOwn(value, '$zerobus') || Object.getOwnPropertySymbols(value).length)
@@ -62,7 +69,7 @@ function encode(value: unknown, depth: number): unknown {
         .map((key) => [key, encode(value[key], depth + 1)]),
     );
   }
-  invalid('Use JSON values, bigint, Date or Uint8Array for row fields.');
+  invalid('Use JSON values, bigint, Date, Uint8Array or Map for row fields.');
 }
 export function encodeRows(rows: readonly object[]): string {
   if (!Array.isArray(rows) || !rows.length) invalid('Supply a non-empty rows array.');
@@ -102,6 +109,16 @@ function revive(_: string, value: unknown, context?: { source?: string }) {
   const tag = value.$zerobus;
   if (Object.keys(value).length !== 1 || !Array.isArray(tag)) invalid('Invalid typed value.');
   if (tag.length === 1 && tag[0] === 'negativeZero') return -0;
+  if (tag.length === 2 && tag[0] === 'map' && Array.isArray(tag[1])) {
+    const map = new Map<unknown, unknown>();
+    for (const pair of tag[1]) {
+      if (!Array.isArray(pair) || pair.length !== 2) invalid('Expected a map entry with a key and value.');
+      // Map silently replaces duplicate keys and turns negative zero into positive zero.
+      if (map.has(pair[0]) || Object.is(pair[0], -0)) invalid('Expected distinct, exact map keys.');
+      map.set(pair[0], pair[1]);
+    }
+    return map;
+  }
   if (tag.length !== 2 || typeof tag[1] !== 'string') invalid('Expected a typed string value.');
   const text = tag[1];
   switch (tag[0]) {

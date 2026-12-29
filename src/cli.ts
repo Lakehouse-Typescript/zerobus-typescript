@@ -24,6 +24,9 @@ const usage = [
   '  --ca PATH            Trust this root certificate for gRPC',
   '  -h, --help           Show this help',
   '  --version            Print package version',
+  '',
+  'Example:',
+  '  ' + command + ' stats --url http://127.0.0.1:8080',
 ].join('\n');
 
 async function configuration(path: string, inspecting = false) {
@@ -178,6 +181,10 @@ async function main() {
   }
 }
 main().catch((error) => {
-  console.error(command + ': ' + (error instanceof Error ? error.message : String(error)));
+  let message = error instanceof Error ? error.message : String(error);
+  if (error instanceof TypeError && 'code' in error && String(error.code).startsWith('ERR_PARSE_ARGS_')) {
+    message = `${message.split('. To specify a positional argument')[0]}\nRun ${command} --help for usage.`;
+  }
+  console.error(command + ':', message);
   process.exitCode = 1;
 });

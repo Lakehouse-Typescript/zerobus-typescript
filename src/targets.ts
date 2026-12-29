@@ -1,10 +1,16 @@
 import { resolve } from 'node:path';
-import { FileStorage, getDeltaErrorCode, openTable, type DeltaStorage } from 'delta-typescript';
+import {
+  FileStorage,
+  getDeltaErrorCode,
+  openTable,
+  type DeltaField,
+  type DeltaStorage,
+} from 'delta-typescript';
 import { getIcebergErrorCode } from 'iceberg-typescript';
 import type { RestCatalog, TableIdentifier } from 'iceberg-typescript/rest';
 import { LocalTable } from 'iceberg-typescript/table';
 import type { Checkpoint, Group, Progress } from './checkpoint.js';
-import { digest, type Row } from './codec.js';
+import { digest, plain, type Row } from './codec.js';
 import { deltaHistory, deltaLogPath, icebergMarker, recoverIceberg } from './history.js';
 import { invalid, ZerobusError } from './errors.js';
 
@@ -28,14 +34,57 @@ function changed(): never {
     'Table identity or ingestion history changed. Check the target and its checkpoint.',
   );
 }
-function checkRows(rows: Row[], fields: readonly { name: string; type: unknown }[]) {
+type Column = LocalTable['schema']['fields'][number] | DeltaField;
+
+// A plain JSON producer can use decimal text for signed 64-bit fields. Work
+// on the checkpoint's decoded copy, keeping the original retry fingerprint.
+function convertLongs(value: unknown, type: Column['type']): unknown {
+  if (typeof type === 'string') {
+    return type === 'long' && typeof value === 'string' && /^-?\d{1,19}$/.test(value) ? BigInt(value) : value;
+  }
+  if (value == null) return value;
+  if (type.type === 'struct') {
+    if (plain(value)) {
+      for (const field of type.fields) {
+        if (Object.hasOwn(value, field.name)) value[field.name] = convertLongs(value[field.name], field.type);
+      }
+    }
+  } else if (type.type === 'list' || type.type === 'array') {
+    if (Array.isArray(value)) {
+      const element = type.type === 'list' ? type.element : type.elementType;
+      for (let i = 0; i < value.length; i++) value[i] = convertLongs(value[i], element);
+    }
+  } else if (type.type === 'map') {
+    const key = 'key' in type ? type.key : type.keyType;
+    const item = 'value' in type ? type.value : type.valueType;
+    if (value instanceof Map) value = Array.from(value);
+    if (key === 'string' && plain(value)) {
+      for (const k of Object.keys(value)) value[k] = convertLongs(value[k], item);
+    } else if (Array.isArray(value)) {
+      // Distinct decimal spellings can collapse to one key during conversion.
+      const seen = key === 'long' ? new Set<bigint>() : undefined;
+      for (const pair of value) {
+        if (!Array.isArray(pair) || pair.length !== 2) invalid('Expected a map entry with a key and value.');
+        pair[0] = convertLongs(pair[0], key);
+        pair[1] = convertLongs(pair[1], item);
+        if (seen && (typeof pair[0] === 'bigint' || Number.isSafeInteger(pair[0]))) {
+          const id = BigInt(pair[0]);
+          if (seen.has(id)) invalid('Each long map key must be unique.');
+          seen.add(id);
+        }
+      }
+    }
+  }
+  return value;
+}
+
+function checkRows(rows: Row[], fields: readonly Column[]) {
   const columns = new Map(fields.map((f) => [f.name, f.type]));
   for (const [i, row] of rows.entries()) {
     for (const [key, value] of Object.entries(row)) {
-      if (!columns.has(key)) invalid('Row ' + (i + 1) + ' contains an unknown field.');
-      // Plain JSON clients can send exact signed 64-bit values in decimal form.
-      if (columns.get(key) === 'long' && typeof value === 'string' && /^-?\d{1,19}$/.test(value))
-        row[key] = BigInt(value);
+      const type = columns.get(key);
+      if (type === undefined) invalid('Row ' + (i + 1) + ' contains an unknown field.');
+      row[key] = convertLongs(value, type);
     }
   }
 }
@@ -140,7 +189,7 @@ interface IceState {
   readonly metadata: LocalTable['metadata'];
   uuid(): string | undefined;
   properties(): Readonly<Record<string, string>>;
-  readonly schema: { readonly fields: readonly { name: string; type: unknown }[] };
+  readonly schema: { readonly fields: readonly Column[] };
 }
 export function icebergSource(target: Extract<Target, { format: 'iceberg' }>) {
   const local = 'path' in target ? resolve(target.path) : undefined;

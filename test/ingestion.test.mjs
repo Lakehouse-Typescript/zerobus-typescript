@@ -300,12 +300,41 @@ test('typed row codec preserves nested bytes, dates and signed integers and reje
     Infinity,
     Number.MAX_SAFE_INTEGER + 1,
     { $zerobus: ['tag'] },
-    new Map(),
+    new Set(),
   ]) {
     assert.throws(() => encodeRows([{ value }]), ZerobusError);
   }
   assert.throws(() => decodeRows('[{"id":{"$zerobus":["bigint","nan"]}}]'), ZerobusError);
   assert.throws(() => decodeRows(new Uint8Array([255])), ZerobusError);
+});
+
+test('typed maps preserve entry order and sliced bytes through the row codec', () => {
+  const bytes = Buffer.from([1, 0, 255, 2]).subarray(1, 3);
+  const values = new Map([
+    [row.id, new Map([['attachment', bytes]])],
+    ['001', null],
+    ['__proto__', new Map()],
+  ]);
+  const encoded = encodeRows([{ values }]);
+  const [decoded] = decodeRows(encoded);
+  assert.deepEqual(decoded.values, values);
+  assert.deepEqual(Array.from(decoded.values.keys()), [row.id, '001', '__proto__']);
+  assert.equal(encodeRows([decoded]), encoded);
+  for (const pairs of [
+    [
+      ['a', 1],
+      ['a', 2],
+    ],
+    [['a']],
+    ['ab'],
+    [[{ $zerobus: ['negativeZero'] }, 1]],
+  ]) {
+    const json = JSON.stringify([{ values: { $zerobus: ['map', pairs] } }]);
+    assert.throws(() => decodeRows(json), { code: 'INVALID_ARGUMENT' });
+  }
+  const cycle = new Map();
+  cycle.set('self', cycle);
+  assert.throws(() => encodeRows([{ cycle }]), { code: 'INVALID_ARGUMENT' });
 });
 
 test('each JSON object has distinct decoded field names, including typed values', () => {

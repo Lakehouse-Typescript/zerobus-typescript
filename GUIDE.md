@@ -86,15 +86,31 @@ POST also accepts application/x-ndjson. Every response uses JSON. A decimal vers
 
 ### Value encoding
 
-Use the destination schema to select field names and values. The writers validate types, required fields and table constraints. Top-level long fields accept signed decimal strings. Use the exported encodeRows and decodeRows functions for nested values. The reserved $zerobus field represents typed transport values.
+Use the destination schema to select field names and values. The writers validate types, required fields and table constraints. Signed decimal strings work for `long` fields at every level, including structs, list elements, map keys and map values. A string column keeps its original text. Use the exported `encodeRows` and `decodeRows` functions for nested values. The reserved `$zerobus` field represents typed transport values.
 
 | JavaScript | JSON representation |
 | --- | --- |
 | 9007199254740993n | {"$zerobus":["bigint","9007199254740993"]} |
 | Date at midnight UTC | {"$zerobus":["date","2026-01-01T00:00:00.000Z"]} |
 | Uint8Array containing 0 and 255 | {"$zerobus":["binary","AP8="]} |
+| Map with one entry | {"$zerobus":["map",[["region","west"]]]} |
 
-Use finite numbers, safe integers, plain records, arrays and the tagged types above. Keep record nesting within 64 levels. Malformed input or an invalid row returns HTTP 400. Each request defines one validation unit. When a combined batch contains an invalid request, the writer retries each neighbor independently.
+Use finite numbers, safe integers, plain records, arrays and the tagged types above. Keep record nesting within 64 levels. Each request defines one validation unit. A schema failure splits a combined batch into halves at request boundaries. The writer saves both halves in SQLite before continuing in order. Valid neighbors can still share a commit. A request with an invalid row receives HTTP 400 and can be corrected under the same key.
+
+### Copy nested rows between table formats
+
+The Iceberg and Delta readers return JavaScript `Map` values. Send a batch from either reader directly to a matching target. For example, copy one identified batch from a Delta snapshot to an Iceberg table.
+
+~~~ts
+const rows = await deltaTable.read()
+if (rows.length) {
+  await client.ingest('iceberg_orders', rows, {
+    idempotencyKey: `orders-snapshot-${deltaTable.version}`,
+  })
+}
+~~~
+
+Use a stable source version, batch boundary and row order for retries. Keep map entries in the same order and use the same representation for each value. A plain JSON producer can send a string-keyed map as an object or any map as an array of `[key, value]` pairs. For a map from `long` to `long`, `[["9007199254740993","42"]]` preserves the full key. Give each key a distinct value after conversion. For example, `"01"` and `"1"` represent the same long key.
 
 Give each field a unique name within its JSON object. Escaped names count by their decoded value, so `"id"` and `"\u0069d"` identify the same field. A duplicate returns `INVALID_ARGUMENT` before queuing. Send the corrected request with the same idempotency key.
 

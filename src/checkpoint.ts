@@ -300,14 +300,16 @@ export class Checkpoint {
     });
   }
   invalid(group: Group) {
-    // A malformed request may have been coalesced with valid ones. Retry its
-    // neighbors individually before rejecting a single invalid submission.
+    // Split only at request boundaries. Persist both ordered halves in one
+    // statement so a restart cannot recombine them or reuse a staged attempt.
     if (group.entries.length > 1) {
+      const right = group.entries[Math.floor(group.entries.length / 2)]!.id;
       this.#db
         .prepare(
-          'UPDATE queue SET groupId=NULL,individual=1,attempt=NULL,icebergSequence=NULL,deltaHash=NULL WHERE groupId=?',
+          'UPDATE queue SET groupId=CASE WHEN id>=? THEN ? ELSE groupId END,' +
+            'attempt=NULL,icebergSequence=NULL,deltaHash=NULL WHERE groupId=?',
         )
-        .run(group.id);
+        .run(right, right, group.id);
     } else {
       this.#db.prepare('DELETE FROM queue WHERE id=? AND version IS NULL').run(group.id);
     }
