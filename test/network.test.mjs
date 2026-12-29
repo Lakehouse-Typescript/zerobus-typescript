@@ -102,18 +102,22 @@ test('both protocols authenticate and validate before writing', async (t) => {
   assert.deepEqual(await rows(), [row, { id: 4n, name: 'ok' }]);
 });
 
-test('lossy wire numbers leave the queue and retry receipts untouched', async (t) => {
+test('lossy numbers and duplicate fields leave the queue and retry receipts untouched', async (t) => {
   const { open, rows } = await fixture(t);
   const bus = await open();
   const { url, grpcAddress } = await bus.listen({ token, grpcPort: 0 });
   const post = (body, type = 'application/json') =>
     fetch(url + '/v1/ingest/orders', { method: 'POST', headers: { ...headers, 'content-type': type }, body });
   const rounded = '{"id":1.0000000000000001,"name":"A"}';
+  const duplicate = '{"id":2,"\\u0069d":1,"name":"A"}';
   const valid = '{"id":1,"name":"A"}';
   const json = (row) => '{"rows":[' + row + ']}';
   const initial = bus.stats();
   for (const response of [
     await post(json(rounded)),
+    await post(json(duplicate)),
+    await post('{"rows":[],"rows":[' + valid + ']}'),
+    await post(valid + '\n' + duplicate + '\n', 'application/x-ndjson'),
     await post(valid + '\n{"id":1e-400,"name":"B"}\n', 'application/x-ndjson'),
   ]) {
     assert.equal(response.status, 400);
@@ -129,21 +133,22 @@ test('lossy wire numbers leave the queue and retry receipts untouched', async (t
   const request = {
     target: 'orders',
     idempotencyKey: headers['idempotency-key'],
-    rowsJson: Buffer.from('[' + rounded + ']'),
   };
-  await assert.rejects(
-    new Promise((resolve, reject) => {
-      rpc.makeUnaryRequest(
-        method.path,
-        method.requestSerialize,
-        method.responseDeserialize,
-        request,
-        metadata,
-        (error, receipt) => (error ? reject(error) : resolve(receipt)),
-      );
-    }),
-    { code: status.INVALID_ARGUMENT },
-  );
+  for (const raw of [rounded, duplicate]) {
+    await assert.rejects(
+      new Promise((resolve, reject) => {
+        rpc.makeUnaryRequest(
+          method.path,
+          method.requestSerialize,
+          method.responseDeserialize,
+          { ...request, rowsJson: Buffer.from('[' + raw + ']') },
+          metadata,
+          (error, receipt) => (error ? reject(error) : resolve(receipt)),
+        );
+      }),
+      { code: status.INVALID_ARGUMENT },
+    );
+  }
   assert.deepEqual(bus.stats(), initial);
   assert.equal(await bus.getReceipt('orders', request.idempotencyKey), undefined);
   assert.deepEqual(await rows(), []);
@@ -151,6 +156,8 @@ test('lossy wire numbers leave the queue and retry receipts untouched', async (t
   const first = await (await post(json(valid))).json();
   assert.equal(first.duplicate, false);
   assert.equal((await post(json(rounded))).status, 400);
+  assert.equal((await post(json(duplicate))).status, 400);
+  assert.equal(bus.stats().duplicates, 0);
   const retry = await post('{"id":10e-1,"name":"A"}', 'application/x-ndjson');
   assert.deepEqual(await retry.json(), { ...first, duplicate: true });
   assert.deepEqual(await rows(), [{ id: 1n, name: 'A' }]);
@@ -164,7 +171,6 @@ test('CLI serves a configured table, writes over HTTP and reads stats', { timeou
     config,
     JSON.stringify({ checkpoint: 'service.sqlite', targets: { orders: { format: 'delta', path: 'delta' } } }),
   );
-  await writeFile(file, '{"id":"9007199254740993","name":"München"}\n');
   const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
   const env = { ...process.env, ZEROBUS_TOKEN: token };
   const worker = spawn(
@@ -182,6 +188,9 @@ test('CLI serves a configured table, writes over HTTP and reads stats', { timeou
   const invoke = async (...args) =>
     JSON.parse((await promisify(execFile)(process.execPath, [cli, ...args], { env })).stdout);
   const args = ['--target', 'orders', '--key', 'cli', '--file', file, '--ndjson'];
+  await writeFile(file, '{"id":2,"id":1,"name":"A"}\n');
+  await assert.rejects(invoke('ingest', '--url', url, ...args), /duplicate/i);
+  await writeFile(file, '{"id":"9007199254740993","name":"München"}\n');
   assert.equal((await invoke('ingest', '--url', url, ...args)).duplicate, false);
   assert.equal((await invoke('ingest', '--grpc', grpcAddress, ...args)).duplicate, true);
   assert.equal((await invoke('stats', '--url', url)).committedRows, 1);

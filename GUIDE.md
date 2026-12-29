@@ -96,6 +96,8 @@ Use the destination schema to select field names and values. The writers validat
 
 Use finite numbers, safe integers, plain records, arrays and the tagged types above. Keep record nesting within 64 levels. Malformed input or an invalid row returns HTTP 400. Each request defines one validation unit. When a combined batch contains an invalid request, the writer retries each neighbor independently.
 
+Give each field a unique name within its JSON object. Escaped names count by their decoded value, so `"id"` and `"\u0069d"` identify the same field. A duplicate returns `INVALID_ARGUMENT` before queuing. Send the corrected request with the same idempotency key.
+
 Zerobus checks JSON numbers before queuing a request. Equivalent forms such as `1`, `1.0` and `10e-1` share a retry receipt. A number that would round, such as `1.0000000000000001`, returns `INVALID_ARGUMENT` and leaves the queue and existing receipts unchanged. To preserve precision from the start, use strings for exact decimals in compatible columns and `bigint` for large integers.
 
 ## Connect a catalog

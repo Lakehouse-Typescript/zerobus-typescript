@@ -308,6 +308,26 @@ test('typed row codec preserves nested bytes, dates and signed integers and reje
   assert.throws(() => decodeRows(new Uint8Array([255])), ZerobusError);
 });
 
+test('each JSON object has distinct decoded field names, including typed values', () => {
+  for (const json of [
+    '[{"id":9007199254740993,"id":22}]',
+    '[{"address":[{"city":"Oslo","c\\u0069ty":"Lima"}]}]',
+    '[{"id":{"$zerobus":["bigint","1"],"$zerobus":["bigint","2"]}}]',
+    '[{"😀":1,"\\ud83d\\ude00":1}]',
+    '[{"a\\"b":1,"a\\u0022b":2}]',
+    '[{"":0,"":1}]',
+    '[{"__proto__":1,"__proto__":2}]',
+  ]) {
+    assert.throws(() => decodeRows(json), { code: 'INVALID_ARGUMENT', message: /duplicate/i }, json);
+  }
+  const rows = [
+    { '': 1, id: 3, child: { id: '":\\"', ['__proto__']: 'x' }, 'a:b': [{ id: 9n }, { id: 2n }] },
+    { id: 1, ID: 2, 'a\\': 'a,b: {"key":true}', child: {} },
+  ];
+  assert.deepEqual(decodeRows(encodeRows(rows)), rows);
+  assert.deepEqual(decodeRows('[{"\\u0069d":1},{"id":2}]'), [{ id: 1 }, { id: 2 }]);
+});
+
 test('JSON numbers keep their decimal value and signed zero through row encoding', () => {
   const encoded =
     '[{"values":[-0,-0.0e+5,0,0e-999999,0.100,123.450e-2,5e-324,-2.2250738585072014e-308,' +

@@ -124,7 +124,21 @@ function revive(_: string, value: unknown, context?: { source?: string }) {
 export function parseJson(raw: string | Uint8Array): unknown {
   try {
     const body = typeof raw === 'string' ? raw : new TextDecoder('utf-8', { fatal: true }).decode(raw);
-    return JSON.parse(body, revive);
+    // JSON.parse visits each distinct decoded field once, plus a synthetic root.
+    // Each unquoted colon in valid JSON represents one original field. An excess
+    // means a duplicate was overwritten, even if the names used different escapes.
+    let fields = -1;
+    const result = JSON.parse(body, function (key, value, context?: { source?: string }) {
+      if (!Array.isArray(this)) fields++;
+      return revive(key, value, context);
+    });
+    let quoted = false;
+    for (let i = 0; i < body.length; i++) {
+      if (body[i] === '\\') i++;
+      else if (body[i] === '"') quoted = !quoted;
+      else if (!quoted && body[i] === ':' && --fields < 0) invalid('Duplicate JSON field name.');
+    }
+    return result;
   } catch (error) {
     if (error instanceof ZerobusError) throw error;
     invalid('Expected UTF-8 JSON and valid typed fields.');
