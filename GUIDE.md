@@ -66,7 +66,7 @@ echo '{"id":2,"region":"east"}' | \
 node dist/cli.js stats --url http://127.0.0.1:8080
 ~~~
 
-For a direct HTTP request, send the bearer token and an Idempotency-Key. A key consists of 1–256 visible ASCII characters. Scope keys to a target and keep each request's row order stable. Field order within records can change across retries.
+For a direct HTTP request, send the bearer token and an Idempotency-Key. A key consists of 1–256 visible ASCII characters. Scope keys to a target and keep each request's row order stable. Field order within records can change across retries. Escaped field names keep their exact spelling after decoding, including quotes, backslashes and Unicode characters.
 
 ~~~sh
 curl --fail http://127.0.0.1:8080/v1/ingest/orders \
@@ -207,7 +207,7 @@ For Delta, retain the original JSON commits for the latest confirmed receipt and
 
 When a transaction marker expires, keep the JSON log from the latest confirmed receipt through the current table version. Before the first receipt, keep every commit after the target was registered. Older checkpoints that predate registration tracking use version 1 as the first possible append.
 
-Inspection and startup check that range once when the marker is absent. Only commits from this stream affect recovery. For example, if a backup records version 8 and the stream also acknowledged version 12, inspection reports `checkpoint-behind` even after the transaction marker expires. Restore the checkpoint containing the version 12 receipt before resuming.
+Inspection, startup, live appends and receipt lookups verify that range when the marker expires. Only commits from this stream affect recovery. For example, if a backup records version 8 and the stream also acknowledged version 12, inspection reports `checkpoint-behind` even after the transaction marker expires. Restore the checkpoint containing the version 12 receipt before resuming. A running writer also verifies newer stream positions against its local publication records. This protects retries when two writers start from copies of one checkpoint and advance at different rates.
 
 After a lost acknowledgment, resubmit the original key and payload. The clients retry transient unary calls twice by default with a 30-second deadline per attempt. Set retries and timeoutMs to tune this behavior. A temporary storage outage returns UNAVAILABLE after writer retries. The durable queue remains available to the next retry, flush or restart. If recovery needs an expired Delta commit, restore the log history before reopening the writer. Keep receipt history for the required deduplication period. The checkpoint grows with the number of distinct accepted keys.
 

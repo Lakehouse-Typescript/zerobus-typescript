@@ -30,9 +30,14 @@ export function plain(value: unknown): value is Row {
   );
 }
 
-function checkNumber(value: number) {
+function numberError(value: number, source?: string) {
   if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)))
-    invalid('Use a finite number or an exact bigint.');
+    return 'Use a finite number or an exact bigint.';
+  if (source !== undefined) {
+    const encoded = String(value);
+    if (source !== encoded && decimalForm(source) !== decimalForm(encoded))
+      return 'Use a JSON number that preserves its decimal value, or send an exact string or bigint.';
+  }
 }
 
 // Sorting record fields makes a retried request insensitive to JSON object key order.
@@ -40,7 +45,8 @@ function encode(value: unknown, depth: number): unknown {
   if (depth > 64) invalid('Rows may nest up to 64 levels.');
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
   if (typeof value === 'number') {
-    checkNumber(value);
+    const error = numberError(value);
+    if (error) invalid(error);
     if (Object.is(value, -0)) return { $zerobus: ['negativeZero'] };
     return value;
   }
@@ -63,11 +69,9 @@ function encode(value: unknown, depth: number): unknown {
   if (plain(value)) {
     if (Object.hasOwn(value, '$zerobus') || Object.getOwnPropertySymbols(value).length)
       invalid('Use string fields and reserve $zerobus for transport values.');
-    return Object.fromEntries(
-      Object.keys(value)
-        .sort()
-        .map((key) => [key, encode(value[key], depth + 1)]),
-    );
+    const record: Row = Object.hasOwn(value, '__proto__') ? Object.create(null) : {};
+    for (const key of Object.keys(value).sort()) record[key] = encode(value[key], depth + 1);
+    return record;
   }
   invalid('Use JSON values, bigint, Date, Uint8Array or Map for row fields.');
 }
@@ -95,17 +99,7 @@ function decimalForm(token: string): string {
   return sign + digits.slice(first, end) + 'e' + power;
 }
 
-function revive(_: string, value: unknown, context?: { source?: string }) {
-  if (typeof value === 'number') {
-    checkNumber(value);
-    // Detect rounding before the parsed rows become a retry fingerprint.
-    const source = context?.source;
-    const encoded = String(value);
-    if (!source || (source !== encoded && decimalForm(source) !== decimalForm(encoded)))
-      invalid('Use a JSON number that preserves its decimal value, or send an exact string or bigint.');
-    return value;
-  }
-  if (!plain(value) || !Object.hasOwn(value, '$zerobus')) return value;
+function reviveTag(value: Row) {
   const tag = value.$zerobus;
   if (Object.keys(value).length !== 1 || !Array.isArray(tag)) invalid('Invalid typed value.');
   if (tag.length === 1 && tag[0] === 'negativeZero') return -0;
@@ -138,23 +132,85 @@ function revive(_: string, value: unknown, context?: { source?: string }) {
   }
   invalid('Invalid typed value.');
 }
+// Decode escaped field names as individual JSON strings. Some runtimes can
+// reuse a previous name when keys share a prefix of backslash escapes.
+// Give each such key a temporary name, including real keys in that namespace.
+function parseRecords(body: string, names: Map<string, string>): unknown {
+  if (!body.includes('\\')) return JSON.parse(body);
+  const parts: string[] = [];
+  let last = 0;
+  for (let i = 0; i < body.length; i++) {
+    if (body[i] !== '"') continue;
+    const start = i;
+    let escaped = false;
+    while (++i < body.length && body[i] !== '"') {
+      if (body[i] === '\\') {
+        escaped = true;
+        i++;
+      }
+    }
+    if (!escaped && body[start + 1] !== '~') continue;
+    const end = i + 1;
+    let next = end;
+    while (next < body.length && /[ \n\r\t]/.test(body[next]!)) next++;
+    if (body[next] !== ':') continue;
+    const key = '~' + names.size;
+    names.set(key, JSON.parse(body.slice(start, end)) as string);
+    parts.push(body.slice(last, start), '"', key, '"');
+    last = end;
+  }
+  if (!parts.length) return JSON.parse(body);
+  parts.push(body.slice(last));
+  return JSON.parse(parts.join(''));
+}
+
 export function parseJson(raw: string | Uint8Array): unknown {
   try {
     const body = typeof raw === 'string' ? raw : new TextDecoder('utf-8', { fatal: true }).decode(raw);
-    // JSON.parse visits each distinct decoded field once, plus a synthetic root.
-    // Each unquoted colon in valid JSON represents one original field. An excess
-    // means a duplicate was overwritten, even if the names used different escapes.
-    let fields = -1;
-    const result = JSON.parse(body, function (key, value, context?: { source?: string }) {
-      if (!Array.isArray(this)) fields++;
-      return revive(key, value, context);
-    });
-    let quoted = false;
-    for (let i = 0; i < body.length; i++) {
-      if (body[i] === '\\') i++;
-      else if (body[i] === '"') quoted = !quoted;
-      else if (!quoted && body[i] === ':' && --fields < 0) invalid('Duplicate JSON field name.');
+    // Native parsing builds the tree once. Visit only containers to restore
+    // typed values, counting the distinct fields in each decoded record.
+    let fields = 0;
+    const names = new Map<string, string>();
+    function restore(value: unknown): unknown {
+      if (value === null || typeof value !== 'object') return value;
+      if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i++) value[i] = restore(value[i]);
+        return value;
+      }
+      const input = value as Row;
+      const record: Row = names.size
+        ? Object.fromEntries(Object.keys(input).map((key) => [names.get(key) ?? key, input[key]]))
+        : input;
+      for (const key of Object.keys(record)) {
+        fields++;
+        const child = record[key];
+        if (child !== null && typeof child === 'object') record[key] = restore(child);
+      }
+      return Object.hasOwn(record, '$zerobus') ? reviveTag(record) : record;
     }
+    const result = restore(parseRecords(body, names));
+
+    // JSON.parse checked the syntax. Outside strings every colon is a field,
+    // and every digit or minus starts a number. Compare the original token
+    // before any rounded value can enter a retry fingerprint.
+    let quoted = false;
+    let numericError: string | undefined;
+    const number = /[-+.0-9eE]+/y;
+    for (let i = 0; i < body.length; i++) {
+      const c = body[i]!;
+      if (c === '\\') i++;
+      else if (c === '"') quoted = !quoted;
+      else if (!quoted) {
+        if (c === ':' && --fields < 0) invalid('Duplicate JSON field name.');
+        if (c === '-' || (c >= '0' && c <= '9')) {
+          number.lastIndex = i;
+          const token = number.exec(body)![0];
+          numericError ??= numberError(Number(token), token);
+          i = number.lastIndex - 1;
+        }
+      }
+    }
+    if (numericError) invalid(numericError);
     return result;
   } catch (error) {
     if (error instanceof ZerobusError) throw error;

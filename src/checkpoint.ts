@@ -190,15 +190,20 @@ export class Checkpoint {
   firstPending(name: string) {
     return firstPending(this.#db, name);
   }
-  icebergPublication(name: string, sequence: bigint) {
+  publication(name: string, sequence: bigint) {
     if (sequence > Number.MAX_SAFE_INTEGER) return;
     const row = this.#db
       .prepare(
-        'SELECT coalesce(version,attempt) AS snapshot,icebergSequence FROM queue WHERE target=? AND id=?',
+        'SELECT coalesce(version,attempt) AS publication,icebergSequence,deltaHash FROM queue WHERE target=? AND id=?',
       )
       .get(name, sequence);
-    if (row?.snapshot == null) return;
-    return { sequence, attempt: String(row.snapshot), icebergSequence: row.icebergSequence as string | null };
+    if (row?.publication == null) return;
+    return {
+      sequence,
+      attempt: String(row.publication),
+      icebergSequence: row.icebergSequence as string | null,
+      deltaHash: row.deltaHash as string | null,
+    };
   }
   pendingTargets(): string[] {
     return this.#db

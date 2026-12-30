@@ -140,7 +140,8 @@ async function deltaSink(name: string, storage: DeltaStorage, db: Checkpoint): P
   const uuid = initial.metadata.id;
   const appId = db.bind(name, 'delta:' + uuid, initial.version);
   const history = deltaHistory(storage, appId);
-  await history.recover(initial, db.confirmed(name), db.firstPending(name), db.deltaStart(name));
+  const start = db.deltaStart(name);
+  await history.recover(initial, db.confirmed(name), db.firstPending(name), start);
   async function open(group?: Group) {
     // A concurrent append can advance the checkpoint while this read is in flight.
     const confirmed = db.confirmed(name);
@@ -153,21 +154,30 @@ async function deltaSink(name: string, storage: DeltaStorage, db: Checkpoint): P
     );
     const table = await openTable(tracked.storage);
     if (table.metadata.id !== uuid) changed();
-    await history.verify(table, confirmed, tracked.previousBytes());
-    return table;
+    // Queue IDs can have gaps. Another writer restored from a copy can publish
+    // a lower ID than our next one, including while its marker is expiring.
+    const pending = group && {
+      sequence: BigInt(group.id),
+      attempt: group.attempt,
+      deltaHash: group.deltaHash,
+    };
+    const published = await history.recover(
+      table,
+      confirmed,
+      pending,
+      start,
+      tracked.previousBytes(),
+      group ? undefined : (sequence) => db.publication(name, sequence),
+    );
+    return { table, published };
   }
   return {
     async verifyIdentity() {
       await open();
     },
     async append(group) {
-      const table = await open(group);
+      const { table, published } = await open(group);
       const sequence = BigInt(group.id);
-      const published = await history.published(table, {
-        sequence,
-        attempt: group.attempt,
-        deltaHash: group.deltaHash,
-      });
       if (published !== undefined) {
         group.deltaHash = published.deltaHash;
         return published.version;
@@ -231,7 +241,7 @@ async function icebergSink(
       // must identify an exact snapshot staged or acknowledged by this writer.
       const concurrent =
         marker && confirmed && marker.sequence > confirmed.sequence
-          ? db.icebergPublication(name, marker.sequence)
+          ? db.publication(name, marker.sequence)
           : undefined;
       recoverIceberg(table.metadata, stream, marker, confirmed, concurrent);
     },

@@ -206,8 +206,10 @@ export function deltaHistory(storage: DeltaStorage, appId: string) {
     confirmed: Progress | undefined,
     pending: Attempt | undefined,
     start: bigint,
+    previousBytes?: Uint8Array,
+    concurrent?: (sequence: bigint) => Attempt | undefined,
   ) {
-    await verify(table, confirmed);
+    await verify(table, confirmed, previousBytes);
     const marker = table.transactionVersion(appId);
     const base = confirmed ? BigInt(confirmed.version) : start;
     if (table.version < base) throw new HistoryConflict('table-behind');
@@ -217,8 +219,11 @@ export function deltaHistory(storage: DeltaStorage, appId: string) {
       if (expected > table.version + 1n) throw new HistoryConflict('table-behind');
     }
     if (marker !== undefined) {
-      checkSequence(confirmed, marker, pending?.sequence);
-      return pending && published(table, pending);
+      // A receipt lookup can overlap one or more writes. Match an advanced
+      // marker to a local publication before accepting its sequence.
+      const expected = pending ?? (marker !== confirmed?.sequence ? concurrent?.(marker) : undefined);
+      checkSequence(confirmed, marker, expected?.sequence);
+      return expected && published(table, expected);
     }
 
     // Read a bounded range concurrently, then examine it in version order.
@@ -232,13 +237,14 @@ export function deltaHistory(storage: DeltaStorage, appId: string) {
         if (result.status === 'rejected') throw result.reason;
         const commit = result.value;
         if (!commit) continue;
-        if (commit.sequence !== pending?.sequence) throw new HistoryConflict('checkpoint-behind');
-        if (pending.attempt !== commit.version) throw new HistoryConflict('history-mismatch');
-        matchHash(commit, pending.deltaHash);
+        const expected = pending ?? concurrent?.(commit.sequence);
+        if (commit.sequence !== expected?.sequence) throw new HistoryConflict('checkpoint-behind');
+        if (expected.attempt !== commit.version) throw new HistoryConflict('history-mismatch');
+        matchHash(commit, expected.deltaHash);
         recovered = commit;
       }
     }
     return recovered;
   }
-  return { verify, published, recover };
+  return { recover };
 }
