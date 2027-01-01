@@ -95,7 +95,7 @@ Use the destination schema to select field names and values. The writers validat
 | Uint8Array containing 0 and 255 | {"$zerobus":["binary","AP8="]} |
 | Map with one entry | {"$zerobus":["map",[["region","west"]]]} |
 
-Use finite numbers, safe integers, plain records, arrays and the tagged types above. Keep record nesting within 64 levels. Each request defines one validation unit. A schema failure splits a combined batch into halves at request boundaries. The writer saves both halves in SQLite before continuing in order. Valid neighbors can still share a commit. A request with an invalid row receives HTTP 400 and can be corrected under the same key.
+Use finite numbers, safe integers, plain records, arrays and the tagged types above. Keep record nesting within 64 levels. Each request defines one validation unit. A schema validation error splits a combined batch into halves at request boundaries. The writer saves both halves in SQLite before continuing in order. Valid neighbors can still share a commit. A request with an invalid row receives HTTP 400 and can be corrected under the same key.
 
 ### Copy nested rows between table formats
 
@@ -220,9 +220,9 @@ After a lost acknowledgment, resubmit the original key and payload. The clients 
 | maxBatchBytes | 4 MiB | Canonical JSON budget per request and combined commit |
 | maxPendingRequests | 1,000 | Queued requests across targets |
 | maxPendingBytes | 64 MiB | Queued payload bytes across targets |
-| retries | 3 | Additional attempts for transient publication failures |
+| retries | 3 | Additional attempts for transient publication errors |
 
-Set maxInFlight on bus.listen() to bound concurrent requests across HTTP and gRPC. The default is 32 per listener. HTTP accepts up to maxBatchBytes plus 1 KiB for the envelope. An oversized request returns HTTP 413. Queue saturation returns HTTP 429. Retry transient failures with the original key and exponential backoff. Use bus.stats() for current queue depth and process counts. Call bus.flush() to drain writes immediately, server.close() to stop a listener, and bus.close() to close all listeners and drain the writer. Each process maintains independent counters.
+Set maxInFlight on bus.listen() to bound concurrent requests across HTTP and gRPC. The default is 32 per listener. HTTP accepts up to maxBatchBytes plus 1 KiB for the envelope. An oversized request returns HTTP 413. Queue saturation returns HTTP 429. Retry transient errors with the original key and exponential backoff. Use bus.stats() for current queue depth and process counts. Call bus.flush() to drain writes immediately, server.close() to stop a listener, and bus.close() to close all listeners and drain the writer. Each process maintains independent counters.
 
 ## Development
 
