@@ -10,7 +10,7 @@ Run the [orders example](examples/orders.mjs) from the repository root to retry 
 
 ~~~sh
 npm ci
-npm run example
+npm run demo
 ~~~
 
 Two orders go to Delta over HTTP. The gRPC retry uses the same key and payload, so Zerobus returns the original receipt and counts one duplicate request.
@@ -55,7 +55,18 @@ With the server listening on port `8080`, run `node dist/cli.js stats --url http
 
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `zerobus` CLI.
+### Run the local CLI
+
+After `npm install` and `npm run build` in the repository root, use these commands to see the options and version for `zerobus`.
+
+```sh
+npm run --silent cli -- --help
+npm run --silent cli -- --version
+```
+
+### Test the npm archive
+
+Pack the checkout and install the archive in a temporary project. The final command prints the version of `zerobus` from that project.
 
 ```sh
 npm install

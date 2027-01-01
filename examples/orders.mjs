@@ -1,3 +1,5 @@
+// Run `npm run demo` from the repository root.
+
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';

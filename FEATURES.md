@@ -1,6 +1,8 @@
 # Zerobus TypeScript features
 
-[Quick start](README.md) · [Ingestion guide](GUIDE.md) · [Working example](examples/orders.mjs)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Guide](GUIDE.md)
+
+[Working example](examples/orders.mjs)
 
 | Task | API | Behavior |
 | --- | --- | --- |

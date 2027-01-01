@@ -23,7 +23,7 @@ const usage = [
   '  --tls                Enable TLS for gRPC clients',
   '  --ca PATH            Trust this root certificate for gRPC',
   '  -h, --help           Show this help',
-  '  --version            Print package version',
+  '  --version            Print the installed version',
   '',
   'Example:',
   '  ' + command + ' stats --url http://127.0.0.1:8080',

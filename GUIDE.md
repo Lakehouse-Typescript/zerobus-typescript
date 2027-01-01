@@ -1,6 +1,10 @@
 # Ingestion guide
 
-[Quick start](README.md) · [Capabilities](FEATURES.md) · [Working example](examples/orders.mjs)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Features](FEATURES.md)
+
+[Serve tables](#serve-tables) · [Send records](#send-records) · [Connect a catalog](#connect-a-catalog) · [Inspect a stopped checkpoint](#inspect-a-stopped-checkpoint) · [Recover pending writes](#recover-pending-writes) · [Manage load](#manage-load) · [Development](#development)
+
+[Working example](examples/orders.mjs)
 
 ## Serve tables
 
