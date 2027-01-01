@@ -4,7 +4,7 @@ import { checkKey, checkTarget, encodeRows, type IngestOptions, type Receipt } f
 import { bounded, failure, invalid, ZerobusError } from './errors.js';
 import { remoteFailure, service, serviceFailure, tokenHeader, type WireBatch } from './transport.js';
 
-interface ClientOptions {
+export interface ClientOptions {
   readonly token: string;
   readonly timeoutMs?: number;
   readonly retries?: number;
@@ -18,13 +18,18 @@ export interface GrpcClientOptions extends ClientOptions {
   /** Connect to a TLS endpoint using platform roots or the supplied root certificate. */
   readonly tls?: true | Buffer;
 }
-export interface StreamBatch extends IngestOptions {
-  readonly target: string;
+export interface StreamBatch<Name extends string = string> extends IngestOptions {
+  readonly target: Name;
   readonly rows: readonly object[];
 }
 
-function checkReceipt(value: unknown, target: string, key: string, count: number): Receipt {
-  const row = value as Receipt | undefined;
+function checkReceipt<Name extends string>(
+  value: unknown,
+  target: Name,
+  key: string,
+  count: number,
+): Receipt<Name> {
+  const row = value as Receipt<Name> | undefined;
   if (
     row?.target !== target ||
     row.idempotencyKey !== key ||
@@ -52,7 +57,11 @@ abstract class Remote {
   }
   protected abstract send(batch: WireBatch): Promise<unknown>;
 
-  async ingest(target: string, rows: readonly object[], options: IngestOptions): Promise<Receipt> {
+  async ingest<Name extends string>(
+    target: Name,
+    rows: readonly object[],
+    options: IngestOptions,
+  ): Promise<Receipt<Name>> {
     const key = options?.idempotencyKey;
     checkKey(key);
     checkTarget(target);
@@ -133,7 +142,9 @@ export class ZerobusGrpcClient extends Remote {
   }
 
   /** Send one batch per acknowledgement over a single bidirectional RPC. */
-  async *stream(input: AsyncIterable<StreamBatch> | Iterable<StreamBatch>): AsyncGenerator<Receipt> {
+  async *stream<Name extends string>(
+    input: AsyncIterable<StreamBatch<Name>> | Iterable<StreamBatch<Name>>,
+  ): AsyncGenerator<Receipt<Name>> {
     const method = service.Stream!;
     const call = this.#client.makeBidiStreamRequest<WireBatch, Receipt>(
       method.path,

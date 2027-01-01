@@ -6,9 +6,9 @@ import { serve, type ListenOptions, type ZerobusServer } from './server.js';
 import { connect, type Sink, type Target } from './targets.js';
 import { inspectCheckpoint, type CheckpointInspection } from './inspect.js';
 
-export interface ZerobusOptions {
+export interface ZerobusOptions<Name extends string = string> {
   readonly checkpoint: string;
-  readonly targets: Readonly<Record<string, Target>>;
+  readonly targets: Readonly<Record<Name, Target>>;
   /** Delay the first write on an idle target so small requests can share a commit. */
   readonly lingerMs?: number;
   readonly maxBatchRows?: number;
@@ -47,7 +47,7 @@ function checkOptions(options: ZerobusOptions) {
   if (!options.targets || !Object.keys(options.targets).length) invalid('Supply at least one target.');
 }
 
-export class Zerobus {
+export class Zerobus<TargetName extends string = string> {
   readonly #db: Checkpoint;
   readonly #sinks = new Map<string, Sink>();
   readonly #waiters = new Map<number, Waiter>();
@@ -95,10 +95,10 @@ export class Zerobus {
     return inspectCheckpoint(options);
   }
 
-  static async open(options: ZerobusOptions): Promise<Zerobus> {
-    const bus = new Zerobus(options);
+  static async open<Name extends string>(options: ZerobusOptions<Name>): Promise<Zerobus<Name>> {
+    const bus = new Zerobus<Name>(options);
     try {
-      for (const [name, target] of Object.entries(options.targets)) {
+      for (const [name, target] of Object.entries<Target>(options.targets)) {
         checkTarget(name);
         bus.#sinks.set(name, await connect(name, target, bus.#db));
       }
@@ -131,6 +131,10 @@ export class Zerobus {
     return receipt(item, version, true);
   }
 
+  getReceipt<Name extends TargetName>(
+    target: Name,
+    idempotencyKey: string,
+  ): Promise<Receipt<Name> | undefined>;
   async getReceipt(target: string, idempotencyKey: string): Promise<Receipt | undefined> {
     this.#check(target);
     checkKey(idempotencyKey);
@@ -138,6 +142,11 @@ export class Zerobus {
     if (item?.version) return this.#replay(item, item.version);
   }
 
+  ingest<Name extends TargetName>(
+    target: Name,
+    rows: readonly object[],
+    options: IngestOptions,
+  ): Promise<Receipt<Name>>;
   async ingest(target: string, rows: readonly object[], options: IngestOptions): Promise<Receipt> {
     this.#check(target);
     const key = options?.idempotencyKey;

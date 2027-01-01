@@ -21,10 +21,17 @@ export async function writes(checkpoint: string, catalog: RestCatalog, path: str
   const grpc = new ZerobusGrpcClient({ address: grpcAddress!, token });
   const rows = [{ id: 1n }] as const;
   const options = { idempotencyKey: '1' };
-  const receipt: Receipt = await http.ingest('events', rows, options);
-  const lookup: Promise<Receipt | undefined> = bus.getReceipt('events', options.idempotencyKey);
+  const receipt: Receipt<'events'> = await http.ingest('events', rows, options);
+  const lookup: Promise<Receipt<'events'> | undefined> = bus.getReceipt('events', options.idempotencyKey);
   await lookup;
-  await grpc.ingest('archive', rows, options);
+  // @ts-expect-error The checkpoint is configured for events and archive.
+  await bus.getReceipt('event', options.idempotencyKey);
+  // @ts-expect-error Writes use the target names supplied when opening the bus.
+  await bus.ingest('other', rows, options);
+  const archive: Receipt<'archive'> = await grpc.ingest('archive', rows, options);
+  // @ts-expect-error A receipt always identifies the target supplied by the caller.
+  const wrong: Receipt<'events'> = archive;
+  void wrong;
   grpc.close();
   // @ts-expect-error Every request needs an idempotency key for replay.
   await bus.ingest('events', rows);

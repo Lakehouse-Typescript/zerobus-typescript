@@ -2,7 +2,7 @@
 
 Send records to Apache Iceberg or Delta Lake over HTTP or bidirectional gRPC. Zerobus keeps pending writes in SQLite and combines small requests into table commits. Each committed request gets a receipt.
 
-Node.js 22.15+ · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/zerobus-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/zerobus-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [Quick start](#quick-start) · [Install from source](#install-from-source) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/zerobus-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/zerobus-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
@@ -52,6 +52,18 @@ The receipt reports the number of rows and the committed table version. Reuse `o
 After `npm run build`, use `node dist/cli.js --help` for options or `node dist/cli.js --version` to check the version. The installed command is `zerobus`.
 
 With the server listening on port `8080`, run `node dist/cli.js stats --url http://127.0.0.1:8080` before and after a retry. Compare the reported counts with the receipt from the first write.
+
+## Install from source
+
+From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `zerobus` CLI.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+"$app/node_modules/.bin/zerobus" --version
+```
 
 ## Guides
 

@@ -5,8 +5,8 @@ export type Row = Record<string, unknown>;
 export interface IngestOptions {
   readonly idempotencyKey: string;
 }
-export interface Receipt extends IngestOptions {
-  readonly target: string;
+export interface Receipt<Name extends string = string> extends IngestOptions {
+  readonly target: Name;
   readonly rowCount: number;
   /** Decimal Iceberg snapshot ID or Delta version. */
   readonly version: string;
